@@ -1,0 +1,9 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="ic_24_salary">
+<path id="Rectangle 6292" d="M2 4C2 2.89543 2.89543 2 4 2H20C21.1046 2 22 2.89543 22 4V12C22 13.1046 21.1046 14 20 14H4C2.89543 14 2 13.1046 2 12V4Z" fill="#90D0CC"/>
+<path id="Subtract" d="M21.0012 16C21.0012 17.1044 20.1056 17.9997 19.0012 18H4.99927C3.8947 18 2.99927 17.1046 2.99927 16H21.0012Z" fill="#107F8C"/>
+<path id="Subtract_2" d="M18.0012 20C18.0012 21.1046 17.1048 22 16.0002 22H7.99927C6.8947 22 5.99927 21.1046 5.99927 20H18.0012Z" fill="#107F8C"/>
+<rect id="Rectangle 6295" x="5" y="2" width="5" height="12" fill="white"/>
+<rect id="Rectangle 6296" x="4" y="4" width="6" height="3" rx="1.5" fill="#107F8C"/>
+</g>
+</svg>

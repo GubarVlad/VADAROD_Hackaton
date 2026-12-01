@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --sber-teal: #087481;
+    --sber-teal-dark: #07505a;
+    --sber-teal-light: #1ca8b8;
+    --sber-mint-bg: #eef6f7;
+    --sber-surface: #ffffff;
+    --sber-text-primary: #1a2124;
+    --sber-text-secondary: #75838a;
+    --sber-nav-bg: #1f272a;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: 'Roboto', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #0e1517;
+    color: var(--sber-text-primary);
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes sheetUp {
+  from {
+    transform: translateY(100%);
+    opacity: 0.6;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.animate-sheet-up {
+  animation: sheetUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.2s ease-out forwards;
+}
+
+@keyframes voiceWave {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-voice-wave {
+  animation: voiceWave 0.75s ease-in-out infinite;
+}
+
+.sber-page-bg {
+  background: linear-gradient(
+    180deg,
+    #d7f1f3 0%,
+    #ebf5f7 26%,
+    #f1f5f9 65%,
+    #e6f0f5 100%
+  );
+}
