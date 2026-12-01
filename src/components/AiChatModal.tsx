@@ -88,7 +88,6 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     reviewed: boolean;
     code: string;
   }>();
-  const [smsInput, setSmsInput] = useState('');
 
   const nextId = useRef(1);
   const locked = useRef(false);
@@ -159,9 +158,21 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
         }
         const firstAcc = firstClient.accounts[0];
         try {
-          const next = await banking.session(firstClient.client_id, firstAcc);
+          const key = `bank-chat:${firstClient.client_id}:${firstAcc}`;
+          const id = sessionStorage.getItem(key);
+          const thread = id ? await banking.history(id).catch(() => undefined) : undefined;
+          const next = thread?.session ?? await banking.session(firstClient.client_id, firstAcc);
+          sessionStorage.setItem(key, next.session_id);
           const saved = await banking.settings(next.session_id);
           if (!active) return;
+          if (thread) {
+            const restored: Message[] = [greeting];
+            for (const turn of thread.turns) {
+              restored.push({ id: nextId.current++, role: 'user', text: turn.question },
+                            { id: nextId.current++, role: 'assistant', text: turn.answer });
+            }
+            setMessages(restored);
+          }
           setSession(next);
           setAllowHistory(saved.allow_history);
           setLimit((saved.limit_minor / 100).toFixed(2));
@@ -212,6 +223,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     if (client === undefined || !account) return;
     void run(async () => {
       const next = await banking.session(client, account);
+      sessionStorage.setItem(`bank-chat:${client}:${account}`, next.session_id);
       const saved = await banking.settings(next.session_id);
       setSession(next);
       setAllowHistory(saved.allow_history);
@@ -256,7 +268,6 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     void run(async () => {
       if (action === 'confirm' && !code) {
         const challenge = await banking.sms(session.session_id, draftId);
-        setSmsInput('');
         setSms({ draftId, reviewed, code: challenge.demo_code });
         return;
       }
@@ -676,7 +687,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                   } animate-fade-in`}
                 >
                   <div
-                    className={`max-w-[92%] whitespace-pre-wrap break-words rounded-[16px] px-3.5 py-2.5 text-[14px] leading-[20px] ${
+                    className={`max-w-[92%] whitespace-pre-wrap break-words rounded-[16px] px-3.5 py-2.5 text-[16px] leading-[23px] ${
                       isUser
                         ? 'rounded-tr-[4px] bg-[#087481] text-white shadow-sm'
                         : 'rounded-tl-[4px] bg-white text-[#1a2124] shadow-[0_2px_8px_rgba(11,92,102,0.08)]'
@@ -689,19 +700,9 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                       </p>
                     ) : null}
                     {reply?.steps.length ? (
-                      <details className="mt-1.5 text-[12px] text-[#546269]">
-                        <summary className="cursor-pointer font-medium text-[#087481]">
-                          Шаги агента
-                        </summary>
-                        <ol className="list-inside list-decimal mt-1 space-y-0.5">
-                          {reply.steps.map((step, i) => (
-                            <li key={i}>{step}</li>
-                          ))}
-                        </ol>
-                        <p className="break-all text-[10px] text-[#8c9aa0] mt-1">
-                          Trace: {reply.trace_id}
-                        </p>
-                      </details>
+                      <ul aria-label="Шаги агента" className="mt-3 flex flex-wrap gap-2">
+                        {reply.steps.map((step, i) => <li key={i} className="rounded-xl bg-[#e8f4f3] px-3 py-2 text-[14px] leading-5 text-[#075a65]">{step}</li>)}
+                      </ul>
                     ) : null}
                   </div>
 
@@ -1003,16 +1004,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSmsInput(sms.code);
-                    decide(sms.draftId, 'confirm', sms.reviewed, sms.code);
-                  }}
-                  className="px-3 py-1 rounded-full bg-[#087481] hover:bg-[#098897] text-white text-[12px] font-medium active:scale-95 transition cursor-pointer shrink-0"
-                >
-                  Вставить
-                </button>
+
               </div>
             </div>
 
@@ -1023,9 +1015,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
               className="w-full space-y-3 rounded-t-[24px] bg-white p-5 pb-[max(24px,env(safe-area-inset-bottom))] text-[#1a2124] animate-sheet-up"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (smsInput.length === 4) {
-                  decide(sms.draftId, 'confirm', sms.reviewed, smsInput);
-                }
+                decide(sms.draftId, 'confirm', sms.reviewed, sms.code);
               }}
             >
               <div className="flex items-center justify-between gap-2">
@@ -1043,23 +1033,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                   <X size={18} />
                 </button>
               </div>
-              <p className="rounded-[12px] bg-[#e3f4f3] p-3 text-[13px] text-[#075a65]">
-                Тестовое СМС от сервера: <strong className="tracking-wider">{sms.code}</strong>
-              </p>
-              <label className="block text-[13px] font-medium text-[#546269]">
-                Код из СМС
-                <input
-                  autoFocus
-                  className={`${controlClass} mt-1 text-center text-[20px] font-bold tracking-[0.35em]`}
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  maxLength={4}
-                  value={smsInput}
-                  onChange={(event) =>
-                    setSmsInput(event.target.value.replace(/\D/g, '').slice(0, 4))
-                  }
-                />
-              </label>
+              <p className="text-base text-[#546269]">Демо-код получен. Подтвердите перевод одним нажатием.</p>
               {error && (
                 <p role="alert" className="text-[13px] text-[#873a25]">
                   {error}
@@ -1067,10 +1041,10 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
               )}
               <button
                 type="submit"
-                disabled={busy || smsInput.length !== 4}
+                disabled={busy}
                 className="min-h-[46px] w-full rounded-[12px] bg-[#087481] px-3 text-[15px] font-semibold text-white disabled:opacity-50 active:scale-[0.99] transition cursor-pointer"
               >
-                Подтвердить код
+                Подтвердить перевод
               </button>
             </form>
           </div>

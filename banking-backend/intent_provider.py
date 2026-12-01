@@ -143,7 +143,8 @@ class GroqIntentProvider:
         messages[0]["content"] += (
             "Greetings, thanks, social conversation, help about capabilities and off-topic requests are unknown. "
             "If unknown, write conversational_reply in natural friendly Russian addressing the user as вы. "
-            "Respond directly to what they said in one or two short sentences, then offer relevant banking help. "
+            "For unsupported requests, politely explain the specific limitation and offer one supported banking action. No jokes or off-topic advice. Vary wording using prior turns. "+
+
             "Never invent account data or claim to have read, created or executed anything. "
             "For a supported banking request use an empty conversational_reply.")
         payload = {"model": self.model, "messages": messages, "temperature": 0,
@@ -157,7 +158,19 @@ class GroqIntentProvider:
             response = await client.post("https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": "Bearer " + self.api_key}, json=payload)
             response.raise_for_status()
-        return ChatIntent.model_validate_json(response.json()["choices"][0]["message"]["content"])
+            intent = ChatIntent.model_validate_json(response.json()["choices"][0]["message"]["content"])
+            if intent.intent == "unknown":
+                conversation = [{"role":"system","content":"Ты банковский помощник для ИП. Если просьба вне возможностей банка, ответь по-русски на вы в одном-двух предложениях: назови конкретное действие, с которым не можешь помочь, и предложи одно доступное — показать баланс, найти платёж или подготовить черновик. Учитывай прошлые ответы: при повторной просьбе естественно переформулируй ограничение и поменяй предложение. Без шуток, советов по посторонней теме и вопросов о заказе. На приветствие отвечай приветствием, на вопросы об истории или документе отвечай по переданным данным. Не выдумывай факты и выполненные операции."}, *(history or []), {"role":"user","content":text}]
+                try:
+                    social = await client.post("https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization":"Bearer "+self.api_key},
+                        json={"model":self.model,"messages":conversation,"temperature":0.7,"max_completion_tokens":700})
+                    social.raise_for_status()
+                    answer = social.json()["choices"][0]["message"]["content"]
+                    if answer and answer.strip(): intent.conversational_reply = answer.strip()
+                except (httpx.HTTPError,ValueError,KeyError):
+                    pass
+            return intent
 
 
 class ReplayIntentProvider:

@@ -190,6 +190,7 @@ def sign(request: Request, client: int, ident: int):
                                (amount,client,fields[ACCOUNT],amount)).rowcount
         if not changed:
             raise HTTPException(409,"Недостаточно средств на выбранном счёте")
+        doc["balance_after"] = money(conn.execute("SELECT balance FROM accounts WHERE client=? AND number=?", (client,fields[ACCOUNT])).fetchone()[0])
         doc["status"] = {"id":STATUS["Исполнен"],"name":"Исполнен"}
         save(conn,client,doc)
         return doc

@@ -322,6 +322,15 @@ def edit_draft(request: Request, ident: str, draft_id: str, body: DraftEdit):
     return DraftView(**view(doc),draft_id=draft_id,recipient_warning=warning)
 
 
+@app.get("/v1/sessions/{ident}/history")
+def conversation_history(request: Request, ident: str):
+    ctx = session(request,ident)
+    with db(request) as conn:
+        turns = conn.execute("SELECT question,answer FROM chat_turns WHERE session=? ORDER BY id",(ident,))
+        return {"session":{"session_id":ident,"client_id":ctx["client"],"account_number":ctx["account"]},
+                "turns":[dict(turn) for turn in turns]}
+
+
 @app.post("/v1/sessions/{ident}/messages", response_model=Reply)
 async def chat(request: Request, ident: str, body: ChatIn):
     ctx = session(request,ident)
@@ -346,6 +355,19 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
     lower = text.casefold().replace("ё","е")
     def reply(status,message,**kwargs):
         return Reply(status=status,message=message,trace_id=trace,**kwargs)
+    if (re.search(r"в (?:самом )?начале|перв(?:ое|ым|ый|ая) (?:сообщени|вопрос|просьб)|с чего",lower)
+            and re.search(r"что|како|напомни|повтори|покажи|с чего",lower)):
+        with db(request) as conn:
+            first = conn.execute("SELECT question FROM chat_turns WHERE session=? ORDER BY id LIMIT 1",(ident,)).fetchone()
+        return reply("answer",f"В начале вы написали: «{first[0]}»." if first else "Это ваше первое сообщение в этом чате.")
+    if re.fullmatch(r"(?:напомни[, ]+)?что я (?:тебя |тебе |вам |вас )?(?:попросил[аи]?|написал[аи]?|сказал[аи]?|спросил[аи]?)(?: в (?:прошлом|предыдущем|последнем) сообщении)?[?.! ]*",lower):
+        if not turns:
+            return reply("answer","Это ваше первое сообщение в этом чате.")
+        previous = turns[0]["question"]
+        answer = f"Вы написали: «{previous}»."
+        if re.fullmatch(r"\d+(?:[.,]\d+)?",previous) and len(turns)>1:
+            answer += f" Перед этим вы написали: «{turns[1]['question']}»."
+        return reply("answer",answer)
     refers_to_invoice = re.fullmatch(
         r"(?:пожалуйста[, ]+)?(?:оплати(?:те)?|оплатить|подготовь(?:те)?|создай(?:те)? черновик)"
         r"(?: (?:его|это|её|ее|этот сч[её]т|сч[её]т|по (?:этому |этим )?(?:фото|счету|реквизитам)|по нему))?[.! ]*",lower)
@@ -414,9 +436,14 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         parsed = await provider.classify(text,pending.get("intent"),request.app.state.catalog,history)
         intent = parsed.model_dump()
         log(request,ident,trace,provider.audit_step,200,int((time.monotonic()-start)*1000))
-    except (httpx.HTTPError,ValueError,KeyError):
-        log(request,ident,trace,provider.audit_step,503)
-        return finish(request,ctx,reply("error","Модель недоступна. Проверьте настройки провайдера и повторите запрос."),pending)
+    except (httpx.HTTPError,ValueError,KeyError) as error:
+        status = error.response.status_code if isinstance(error,httpx.HTTPStatusError) else 503
+        log(request,ident,trace,provider.audit_step,status)
+        if re.fullmatch(r"(?:я )?хочу пицц[уы][.! ]*",lower):
+            return reply("answer","Заказать пиццу через банковский чат не получится. Могу показать остаток на счёте.",facts={"suggest_actions":True})
+        message = {429:"Groq временно ограничил число запросов. Попробуйте позже.",
+                   401:"Groq отклонил ключ доступа.",403:"Groq отклонил доступ к модели."}.get(status,"Не удалось получить ответ модели. Повторите запрос.")
+        return finish(request,ctx,reply("error",message),pending)
     operation = intent["intent"]
     if latest and latest[1]=="платеж":
         operation = "search" if lower.startswith(("покажи","открой")) else "repeat"
@@ -678,8 +705,13 @@ async def decision(request: Request, ident: str, draft_id: str, body: ActionIn):
         return finish(request,ctx,Reply(status="error",message=str(error.detail or "Статус отправки неизвестен. Повторите запрос для того же черновика."),
                                         trace_id=trace,facts={"bank_http_status":error.status,"origin_trace_id":row["origin_trace"]},
                                         steps=["Пользователь подтвердил тестовый СМС-код","Тестовый банк не завершил проведение"]))
+    message = f"Документ №{doc['id']} принят банком."
+    if doc["status"]["name"] == "Исполнен":
+        message = f"Платёж №{doc['id']} на {attrs(doc)[AMOUNT]} BYN проведён."
+        if doc.get("balance_after") is not None:
+            message += f" После списания на счёте осталось {doc['balance_after']} BYN."
     return finish(request,ctx,Reply(status="executed" if doc["status"]["name"]=="Исполнен" else "accepted",
-                   message=f"Тестовый документ №{doc['id']}. Статус: {doc['status']['name']}.",trace_id=trace,
+                   message=message,trace_id=trace, options=[Option(label="Последний платёж",value="Покажи последний платёж")],
                    facts={"receipt":view(doc),"origin_trace_id":row["origin_trace"]},
                    steps=["Получено подтверждение с тестовым СМС-кодом","Тестовый банк повторно проверил баланс и вернул статус"]))
 

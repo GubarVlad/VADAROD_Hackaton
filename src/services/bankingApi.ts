@@ -114,6 +114,7 @@ const audioTypes: Record<string, string> = {
 };
 
 export const banking = {
+  history: (id: string) => request<{session: Session; turns: {question: string; answer: string}[]}>(`/sessions/${id}/history`),
   clients: () => request<Client[]>('/clients'),
   session: (client_id: number, account_number: string) =>
     post<Session>('/sessions', { client_id, account_number }),
