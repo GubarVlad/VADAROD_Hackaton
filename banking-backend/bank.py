@@ -1,0 +1,193 @@
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException, Request
+
+from safety import HISTORY_DISABLED, settings
+
+ROOT = Path(__file__).parent
+bank = APIRouter(prefix="/api/v1", tags=["Mock банк"])
+TOKEN = uuid4().hex
+ACCOUNT = "COMMON_COLUMNS_CUSTOMER_ACCOUNT"
+RECIPIENT = "COMMON_COLUMNS_CONTRAGENT"
+AMOUNT = "COMMON_COLUMNS_AMOUNT"
+PURPOSE = "PAYMENT_PURPOSE"
+DATE = "COMMON_COLUMNS_DOC_DATE"
+STATUS = {"Черновик": 17000, "Принят банком": 17020, "Исполнен": 17041}
+
+
+@contextmanager
+def db(request):
+    conn = sqlite3.connect(request.app.state.database, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def attrs(doc):
+    return {entry["enumName"]: entry["value"] for entry in doc["attributes"]}
+
+
+def minor(value):
+    amount = Decimal(str(value).replace(",", "."))
+    if not amount.is_finite() or amount <= 0 or amount > Decimal("1000000000") or amount * 100 != (amount * 100).to_integral_value():
+        raise ValueError("Invalid amount")
+    return int(amount * 100)
+
+
+def money(amount):
+    return f"{Decimal(amount) / 100:.2f}"
+
+
+def doc_date(fields):
+    value = fields.get(DATE)
+    return datetime.strptime(value, "%d.%m.%Y").date().isoformat() if value else ""
+
+
+def authorize(request, client):
+    if request.headers.get("Authorization") != "Bearer " + TOKEN or request.headers.get("X-Client-ID") != str(client):
+        raise HTTPException(403, "Требуется контекст тестового банка")
+    if request.headers.get("X-Mock-Failure") == "500":
+        raise HTTPException(500, "Ошибка тестового банка")
+
+
+def payload(conn, table, client, key=None):
+    if table == "clients":
+        row = conn.execute("SELECT payload FROM clients WHERE id=?", (client,)).fetchone()
+    else:
+        row = conn.execute(f"SELECT payload FROM {table} WHERE client=? AND id=?", (client,key)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Запись не найдена")
+    return json.loads(row[0])
+
+
+@bank.get("/clients/{client}")
+def client_info(request: Request, client: int):
+    authorize(request, client)
+    with db(request) as conn:
+        return payload(conn,"clients",client)
+
+
+@bank.get("/clients/{client}/counterparties")
+def counterparties(request: Request, client: int):
+    authorize(request, client)
+    with db(request) as conn:
+        payload(conn,"clients",client)
+        return [json.loads(row[0]) for row in conn.execute("SELECT payload FROM counterparties WHERE client=?", (client,))]
+
+
+@bank.get("/accounts/{number}/balance")
+def balance(request: Request, number: str):
+    try:
+        client = int(request.headers.get("X-Client-ID",""))
+    except ValueError:
+        raise HTTPException(403, "Не выбран клиент")
+    authorize(request, client)
+    with db(request) as conn:
+        row = conn.execute("SELECT balance FROM accounts WHERE client=? AND number=?", (client,number)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Счёт не найден")
+        return {"clientId":client,"accountNumber":number,"currency":{"code":"933","alphaCode":"BYN"},"balance":money(row[0])}
+
+
+@bank.get("/clients/{client}/documents")
+def documents(request: Request, client: int, docType: str = "", statusId: int = 0, dateFrom: str = "",
+              dateTo: str = "", limit: int = 20, offset: int = 0, isFavorite: bool = None):
+    authorize(request, client)
+    with db(request) as conn:
+        payload(conn,"clients",client)
+        context = conn.execute("SELECT account FROM sessions WHERE id=? AND client=?",
+                               (request.headers.get("X-Session-ID"),client)).fetchone()
+        if not context:
+            raise HTTPException(403,"Нет контекста счёта")
+        if not settings(conn,client,context["account"])[0]:
+            raise HTTPException(403,HISTORY_DISABLED)
+        docs = [json.loads(row[0]) for row in conn.execute("SELECT payload FROM documents WHERE client=?", (client,))]
+    selected = []
+    for doc in docs:
+        date = doc_date(attrs(doc))
+        if (docType and doc.get("docType") != docType or statusId and doc["status"]["id"] != statusId
+                or dateFrom and date < dateFrom or dateTo and date > dateTo
+                or isFavorite is not None and doc.get("isFavorite",False) != isFavorite):
+            continue
+        selected.append(doc)
+    return sorted(selected, key=lambda x:(doc_date(attrs(x)),x["id"]), reverse=True)[max(0,offset):max(0,offset)+max(1,min(100,limit))]
+
+
+def save(conn, client, doc):
+    conn.execute("INSERT INTO documents VALUES(?,?,?) ON CONFLICT(client,id) DO UPDATE SET payload=excluded.payload",
+                 (client,doc["id"],json.dumps(doc,ensure_ascii=False)))
+
+
+@bank.post("/clients/{client}/documents",status_code=201)
+def create(request: Request, client: int, body: dict):
+    authorize(request,client)
+    key = request.headers.get("X-Idempotency-Key")
+    if not key:
+        raise HTTPException(400,"Требуется X-Idempotency-Key")
+    with db(request) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        payload(conn,"clients",client)
+        row = conn.execute("SELECT document FROM creation WHERE client=? AND key=?", (client,key)).fetchone()
+        if row:
+            return payload(conn,"documents",client,row[0])
+        ident = conn.execute("SELECT max(id)+1 FROM documents").fetchone()[0]
+        doc = {"id":ident,"docType":"PAYDOCBY","attributes":[],"status":{"id":STATUS["Черновик"],"name":"Черновик"}}
+        save(conn,client,doc)
+        conn.execute("INSERT INTO creation VALUES(?,?,?)",(client,key,ident))
+        return doc
+
+
+@bank.patch("/clients/{client}/documents/{ident}")
+def fill(request: Request, client: int, ident: int, body: dict):
+    authorize(request,client)
+    with db(request) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = payload(conn,"documents",client,ident)
+        if doc["status"]["name"] != "Черновик":
+            raise HTTPException(409,"Документ недоступен для изменения")
+        doc["attributes"] = body["attributes"]
+        save(conn,client,doc)
+        return doc
+
+
+@bank.post("/clients/{client}/documents/{ident}/sign")
+def sign(request: Request, client: int, ident: int):
+    authorize(request,client)
+    with db(request) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = payload(conn,"documents",client,ident)
+        approval = conn.execute("SELECT decision, snapshot, public_id FROM approvals WHERE client=? AND document=?",
+                                (client,ident)).fetchone()
+        if not approval or approval["decision"] != "confirm" or request.headers.get("X-Idempotency-Key") != approval["public_id"]:
+            raise HTTPException(409,"Нет явного подтверждения")
+        if doc["status"]["name"] in ("Принят банком","Исполнен"):
+            return doc
+        if doc["status"]["name"] != "Черновик" or json.loads(approval["snapshot"]) != doc["attributes"]:
+            raise HTTPException(409,"Черновик изменился")
+        fields = attrs(doc)
+        amount = minor(fields[AMOUNT])
+        allowed, limit = settings(conn,client,fields[ACCOUNT])
+        safety = conn.execute("SELECT * FROM draft_safety WHERE draft=?",(approval["public_id"],)).fetchone()
+        if not allowed and (not safety or safety["uses_history"]):
+            raise HTTPException(403,HISTORY_DISABLED)
+        if safety and safety["warning"] and not safety["reviewed"]:
+            raise HTTPException(409,"Сначала отметьте, что сверили реквизиты получателя")
+        if amount > limit:
+            raise HTTPException(409,f"Платёж {money(amount)} BYN превышает текущий лимит {money(limit)} BYN.")
+        changed = conn.execute("UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",
+                               (amount,client,fields[ACCOUNT],amount)).rowcount
+        if not changed:
+            raise HTTPException(409,"Недостаточно средств на выбранном счёте")
+        doc["status"] = {"id":STATUS["Исполнен"],"name":"Исполнен"}
+        save(conn,client,doc)
+        return doc

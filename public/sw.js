@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sber-business-v1';
+const CACHE_NAME = 'sber-business-v2';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -12,7 +12,9 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+        keys
+          .filter((key) => key.startsWith('sber-business-') && key !== CACHE_NAME)
+          .map((key) => caches.delete(key))
       )
     )
   );
@@ -22,7 +24,7 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  if (url.origin !== self.location.origin) return;
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/v1/')) return;
 
   event.respondWith(
     caches.match(event.request).then((cached) => {

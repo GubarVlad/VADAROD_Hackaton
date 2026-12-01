@@ -1,0 +1,155 @@
+export interface Client {
+  client_id: number;
+  name: string;
+  accounts: string[];
+}
+
+export interface Session {
+  session_id: string;
+  client_id: number;
+  account_number: string;
+}
+
+export interface PaymentDraft {
+  draft_id: string;
+  document_id: number;
+  recipient: string | null;
+  recipient_account: string | null;
+  amount: string | null;
+  currency: 'BYN';
+  purpose: string | null;
+  recipient_warning?: string | null;
+}
+
+export interface ChatReply {
+  status:
+    | 'answer'
+    | 'clarification'
+    | 'confirmation_required'
+    | 'error'
+    | 'executed'
+    | 'cancelled'
+    | 'accepted';
+  message: string;
+  trace_id: string;
+  options: { label: string; value: string }[];
+  draft: PaymentDraft | null;
+  assumptions: string[];
+  steps: string[];
+}
+
+export interface SafetySettings {
+  allow_history: boolean;
+  limit_minor: number;
+}
+
+export interface AuditEvent {
+  trace_id: string;
+  step: string;
+  status: number;
+  duration_ms: number;
+}
+
+export interface Recognition {
+  text: string;
+  suggested_message: string;
+}
+
+export interface SmsChallenge {
+  demo_code: string;
+  expires_in: number;
+}
+
+const baseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
+export const voiceEnabled = import.meta.env.VITE_VOICE_ENABLED !== 'false';
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(baseUrl + '/v1' + path, options);
+  const data = await response.json().catch(() => null);
+  if (!response.ok || data === null) {
+    const detail: unknown = data?.detail;
+    throw new Error(
+      typeof detail === 'string'
+        ? detail
+        : 'Бэкенд недоступен или вернул некорректный ответ.'
+    );
+  }
+  return data as T;
+}
+
+function post<T>(path: string, body: object) {
+  return request<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function upload(path: string, file: Blob, contentType: string) {
+  return request<Recognition>('/media/' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': contentType },
+    body: file,
+  });
+}
+
+const imageTypes: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  heic: 'image/heic',
+  heif: 'image/heif',
+};
+
+const audioTypes: Record<string, string> = {
+  m4a: 'audio/mp4',
+  mp4: 'audio/mp4',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  webm: 'audio/webm',
+  ogg: 'audio/ogg',
+};
+
+export const banking = {
+  clients: () => request<Client[]>('/clients'),
+  session: (client_id: number, account_number: string) =>
+    post<Session>('/sessions', { client_id, account_number }),
+  message: (session: string, message: string, simulate_bank_error = false) =>
+    post<ChatReply>(`/sessions/${session}/messages`, {
+      message,
+      simulate_bank_error,
+    }),
+  sms: (session: string, draft: string) =>
+    post<SmsChallenge>(`/sessions/${session}/drafts/${draft}/sms`, {}),
+  decide: (
+    session: string,
+    draft: string,
+    action: 'confirm' | 'cancel',
+    reviewed_recipient: boolean,
+    sms_code?: string
+  ) =>
+    post<ChatReply>(`/sessions/${session}/drafts/${draft}/decision`, {
+      action,
+      reviewed_recipient,
+      sms_code,
+    }),
+  settings: (session: string) =>
+    request<SafetySettings>(`/sessions/${session}/settings`),
+  saveSettings: (session: string, settings: SafetySettings) =>
+    post<SafetySettings>(`/sessions/${session}/settings`, settings),
+  audit: (session: string) => request<AuditEvent[]>(`/sessions/${session}/audit`),
+  recognize: (file: File) =>
+    upload(
+      'recognize-requisites',
+      file,
+      imageTypes[file.name.split('.').pop()?.toLowerCase() ?? ''] ?? file.type
+    ),
+  transcribe: (file: Blob) =>
+    upload(
+      'transcribe',
+      file,
+      file instanceof File
+        ? audioTypes[file.name.split('.').pop()?.toLowerCase() ?? ''] ?? file.type
+        : file.type.split(';')[0]
+    ),
+};

@@ -65,21 +65,34 @@ export function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (companyId?: string) => {
     const [compList, accList, txList, docList, rateList] = await Promise.all([
       db.getCompanies(),
-      db.getAccounts(),
+      db.getAccounts(companyId),
       db.getTransactions(),
       db.getDocuments(),
       db.getCurrencyRates(),
     ]);
     setCompanies(compList);
-    setActiveCompany((prev) => prev || compList[0] || null);
+    setActiveCompany((prev) => {
+      if (companyId) {
+        return compList.find((c) => c.id === companyId) || compList[0] || null;
+      }
+      return prev || compList[0] || null;
+    });
     setAccounts(accList);
     setTransactions(txList);
     setDocuments(docList);
     setRates(rateList);
   }, []);
+
+  const handleSelectCompany = useCallback(
+    (c: Company) => {
+      setActiveCompany(c);
+      void loadData(c.id);
+    },
+    [loadData]
+  );
 
   useEffect(() => {
     loadData();
@@ -170,7 +183,7 @@ export function App() {
                 <HomeScreen
                   companies={companies}
                   activeCompany={activeCompany}
-                  onSelectCompany={setActiveCompany}
+                  onSelectCompany={handleSelectCompany}
                   accounts={accounts}
                   transactions={transactions}
                   documents={documents}
@@ -199,7 +212,7 @@ export function App() {
                 <InfoScreen
                   companies={companies}
                   activeCompany={activeCompany}
-                  onSelectCompany={setActiveCompany}
+                  onSelectCompany={handleSelectCompany}
                   rates={rates}
                   onOpenAiChat={() => setAiChatOpen(true)}
                   onLogout={handleLogout}
@@ -218,15 +231,7 @@ export function App() {
             <AiChatModal
               open={aiChatOpen}
               onClose={() => setAiChatOpen(false)}
-              onNavigateTab={setActiveTab}
-              onOpenPaymentForm={() =>
-                setPaymentModal({
-                  open: true,
-                  title: 'Платёж внутри РБ',
-                  currency: 'BYN',
-                })
-              }
-              onSignPendingDocs={handleSignPendingDocs}
+              onDataChanged={() => void loadData(activeCompany?.id)}
             />
 
             <PaymentFormModal

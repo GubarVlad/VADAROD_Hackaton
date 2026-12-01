@@ -184,12 +184,151 @@ class LocalStorageDatabaseAdapter implements DatabaseAdapter {
  * Задайте VITE_API_BASE_URL в .env, чтобы переключить адаптер на сервер.
  */
 export const API_CONFIG = {
-  baseUrl: import.meta.env.VITE_API_BASE_URL || '',
+  baseUrl: (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, ''),
   supabaseUrl: import.meta.env.VITE_SUPABASE_URL || '',
   supabaseAnonKey: import.meta.env.VITE_SUPABASE_ANON_KEY || '',
 };
 
-export const db: DatabaseAdapter = new LocalStorageDatabaseAdapter();
+interface DashboardPayload {
+  companies: Company[];
+  accounts: Account[];
+  documents: DocumentItem[];
+  transactions: Transaction[];
+}
+
+class SqliteApiDatabaseAdapter implements DatabaseAdapter {
+  private fallback = new LocalStorageDatabaseAdapter();
+  private activeClientId: string = '2000000020';
+
+  private async fetchDashboard(clientId?: string): Promise<DashboardPayload> {
+    const target = clientId || this.activeClientId;
+    const qs = target ? `?client_id=${encodeURIComponent(target)}` : '';
+    const res = await fetch(`${API_CONFIG.baseUrl}/v1/dashboard${qs}`);
+    if (!res.ok) throw new Error('Backend unavailable');
+    return (await res.json()) as DashboardPayload;
+  }
+
+  async getCompanies(): Promise<Company[]> {
+    try {
+      const data = await this.fetchDashboard();
+      if (data.companies.length) {
+        if (!data.companies.some((c) => c.id === this.activeClientId)) {
+          this.activeClientId = data.companies[0].id;
+        }
+        return data.companies;
+      }
+    } catch {
+      // fallback
+    }
+    return this.fallback.getCompanies();
+  }
+
+  async getAccounts(companyId?: string): Promise<Account[]> {
+    if (companyId) this.activeClientId = companyId;
+    try {
+      const data = await this.fetchDashboard(companyId || this.activeClientId);
+      return data.accounts;
+    } catch {
+      return this.fallback.getAccounts(companyId);
+    }
+  }
+
+  async getTransactions(accountId?: string): Promise<Transaction[]> {
+    try {
+      const data = await this.fetchDashboard(this.activeClientId);
+      return accountId
+        ? data.transactions.filter((t) => t.accountId === accountId)
+        : data.transactions;
+    } catch {
+      return this.fallback.getTransactions(accountId);
+    }
+  }
+
+  async getDocuments(status?: DocumentStatus | 'Все'): Promise<DocumentItem[]> {
+    try {
+      const data = await this.fetchDashboard(this.activeClientId);
+      if (!status || status === 'Все') return data.documents;
+      return data.documents.filter((d) => d.status === status);
+    } catch {
+      return this.fallback.getDocuments(status);
+    }
+  }
+
+  async toggleDocumentFavorite(docId: string): Promise<DocumentItem[]> {
+    try {
+      await fetch(
+        `${API_CONFIG.baseUrl}/v1/documents/${this.activeClientId}/${docId}/favorite`,
+        { method: 'POST' }
+      );
+      return await this.getDocuments();
+    } catch {
+      return this.fallback.toggleDocumentFavorite(docId);
+    }
+  }
+
+  async signPendingDocuments(): Promise<DocumentItem[]> {
+    try {
+      await fetch(
+        `${API_CONFIG.baseUrl}/v1/documents/${this.activeClientId}/sign-pending`,
+        { method: 'POST' }
+      );
+      return await this.getDocuments();
+    } catch {
+      return this.fallback.signPendingDocuments();
+    }
+  }
+
+  async createPayment(payload: NewPaymentPayload) {
+    try {
+      const res = await fetch(`${API_CONFIG.baseUrl}/v1/payments/direct`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_id: Number(this.activeClientId),
+          from_account: payload.fromAccountId,
+          recipient_name: payload.recipientName,
+          recipient_account: payload.recipientAccount,
+          recipient_unp: payload.recipientUnp,
+          amount: payload.amount,
+          purpose: payload.purpose,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        throw new Error(err?.detail || 'Ошибка создания платежа');
+      }
+      const dash = await this.fetchDashboard(this.activeClientId);
+      return {
+        document: dash.documents[0],
+        transaction: dash.transactions[0],
+        accounts: dash.accounts,
+      };
+    } catch (e) {
+      if (e instanceof Error && e.message !== 'Failed to fetch') {
+        throw e;
+      }
+      return this.fallback.createPayment(payload);
+    }
+  }
+
+  getChatHistory() {
+    return this.fallback.getChatHistory();
+  }
+  saveChatHistory(messages: ChatMessage[]) {
+    return this.fallback.saveChatHistory(messages);
+  }
+  clearChatHistory() {
+    return this.fallback.clearChatHistory();
+  }
+  getCurrencyRates() {
+    return this.fallback.getCurrencyRates();
+  }
+  resetDemoData() {
+    return this.fallback.resetDemoData();
+  }
+}
+
+export const db: DatabaseAdapter = new SqliteApiDatabaseAdapter();
 
 export function getAuthSession(): { isAuthenticated: boolean; login: string } {
   return readStorage(STORAGE_KEYS.auth, { isAuthenticated: false, login: '' });

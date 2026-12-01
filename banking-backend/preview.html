@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Бизнес-банк · Тест API</title>
+<style>
+[hidden]{display:none!important}*{box-sizing:border-box}body{margin:0;background:#e8efed;color:#17302a;font:16px/1.45 Inter,system-ui,sans-serif}
+main{width:min(100%,550px);min-height:100dvh;margin:auto;background:#f6faf8;display:flex;flex-direction:column}
+header{background:#123a30;color:white;padding:22px 18px 17px}h1{font-size:24px;margin:0 0 4px}small{display:block;color:#546a61}header small{color:#c3dfd3}
+details,article{margin:12px 14px;padding:12px;background:white;border:1px solid #d5e3dd;border-radius:12px}
+summary{cursor:pointer;font-weight:650}label{display:block;margin:8px 0;font-size:14px}
+select,input,button{font:inherit;border:1px solid #aebfb7;border-radius:9px;padding:8px 11px;min-height:44px}
+select,input{width:100%;background:#fff;color:inherit}button{background:#e5f3ed;color:#103e31;cursor:pointer;font-weight:650}button:disabled{opacity:.55;cursor:default}
+.primary{color:white;background:#096346;border-color:#096346}
+#messages{flex:1;display:grid;align-content:start;padding:0 14px 12px;gap:12px}#messages article{margin:0;max-width:95%;overflow-wrap:anywhere;white-space:pre-wrap}#messages .user{justify-self:end;background:#ddf0e7}
+#messages .draft{width:100%;max-width:100%;border-color:#85b8a7}.buttons{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+form{display:flex;gap:8px;position:sticky;bottom:0;background:#f6faf8;padding:12px 14px max(12px,env(safe-area-inset-bottom));border-top:1px solid #d5e3dd}form input{min-width:0}#status{margin:4px 14px 12px}div.shortcuts{margin:0 14px 12px}div.shortcuts button{font-size:14px}
+.check{display:flex;align-items:center;gap:8px}.check input{width:20px;min-height:20px}.warning{color:#704600;background:#fff5d8;border-radius:8px;padding:8px;margin:6px 0}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Бизнес-банк</h1><small>Проверка API · Тестовые платежи</small></header>
+<details open id="setup"><summary>Клиент и счёт</summary>
+<label>Клиент<select id="clients"></select></label>
+<label>Счёт<select id="accounts"></select></label>
+<button id="start" class="primary" type="button">Начать чат</button>
+</details>
+<details id="safety" hidden><summary>Настройки безопасности</summary>
+<label class="check"><input id="allowHistory" type="checkbox"> Разрешить чтение истории</label>
+<label>Лимит одного платежа, BYN<input id="paymentLimit" inputmode="decimal" type="number" min="0.01" step="0.01"></label>
+<button id="saveSafety" type="button">Сохранить настройки</button>
+</details>
+<small id="status" role="status">Загружаем тестовых клиентов…</small>
+<div class="shortcuts buttons" id="shortcuts" hidden></div>
+<details id="attachments" hidden><summary>Голос и фото реквизитов</summary>
+<small>Голос распознаётся локально или через Groq в песочнице. Фото обрабатывается локально.</small>
+<label>Аудиозапись<input id="voice" type="file" accept="audio/*,.m4a,.mp4" capture></label>
+<label>Фото реквизитов<input id="photo" type="file" accept="image/jpeg,image/png,image/heic,image/heif" capture="environment"></label>
+<small id="attachmentStatus" role="status"></small>
+<textarea id="recognized" rows="4" readonly aria-label="Распознанный текст" hidden style="width:100%"></textarea>
+</details>
+<section id="messages" aria-label="Сообщения" aria-live="polite"></section>
+<form id="chat"><input id="message" aria-label="Сообщение" placeholder="Например, покажи баланс" maxlength="1500" required disabled><button id="send" class="primary" disabled>Отправить</button></form>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let clients=[], session=null, sessionClient=null, busy=false;
+async function api(path, body){
+  const res=await fetch(path, body===undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const data=await res.json();
+  if(!res.ok) throw new Error(typeof data.detail==='string' ? data.detail : 'Ошибка API '+res.status);
+  return data;
+}
+function buttons(container, items){
+  const row=document.createElement('div');row.className='buttons';
+  for(const [text,fn,primary] of items){
+    const button=document.createElement('button');button.type='button';button.textContent=text;
+    if(primary) button.className='primary';
+    button.onclick=()=>fn(button,row);row.append(button);
+  }
+  container.append(row);
+}
+function bubble(text,kind=''){
+  const card=document.createElement('article');card.className=kind;card.textContent=text;$('messages').append(card);return card;
+}
+function render(reply){
+  const card=bubble(reply.message);
+  if(reply.assumptions.length){const note=document.createElement('small');note.textContent=reply.assumptions.join(' ');card.append(note);}
+  if(reply.options.length) buttons(card,reply.options.map(x=>[x.label,()=>send(x.value,x.label)]));
+  if(reply.draft){
+    const d=reply.draft;
+    const draft=bubble(['Черновик №'+d.document_id,d.recipient,d.recipient_account,d.amount+' '+d.currency,d.purpose].filter(Boolean).join('\n'),'draft');
+    let review;
+    if(d.recipient_warning){
+      const warning=document.createElement('p');warning.className='warning';warning.textContent=d.recipient_warning;draft.append(warning);
+      const label=document.createElement('label');label.className='check';
+      review=document.createElement('input');review.type='checkbox';
+      label.append(review,' Я сверил реквизиты');draft.append(label);
+    }
+    buttons(draft,[['Подтвердить',(_,row)=>decision(d.draft_id,'confirm',row,Boolean(review?.checked)),true],['Отменить',(_,row)=>decision(d.draft_id,'cancel',row)]]);
+    if(review){
+      const confirmation=draft.querySelector('button.primary');
+      confirmation.disabled=true;
+      review.onchange=()=>{confirmation.disabled=!review.checked;};
+    }
+  }
+  if(reply.facts.receipt) bubble('Документ №'+reply.facts.receipt.document_id+' · '+reply.facts.receipt.bank_status);
+  window.scrollTo(0,document.body.scrollHeight);
+}
+async function run(action){
+  if(busy) return;
+  busy=true;$('send').disabled=true;$('start').disabled=true;$('status').textContent='Запрос выполняется…';
+  try{await action();$('status').textContent=session?'Сессия открыта':'Выберите счёт';}
+  catch(e){$('status').textContent=e.message;}
+  finally{busy=false;$('send').disabled=!session;$('start').disabled=false;}
+}
+function send(text,label=text){
+  if(!session||!text.trim()||busy)return;
+  run(async()=>{bubble(label,'user');render(await api('/v1/sessions/'+session+'/messages',{message:text}));});
+}
+function decision(id,action,row,reviewed_recipient=false){
+  run(async()=>{
+    const path='/v1/sessions/'+session+'/drafts/'+id;
+    let sms_code;
+    if(action==='confirm'){
+      const challenge=await api(path+'/sms',{});
+      sms_code=window.prompt('Введите код. Тестовое СМС: '+challenge.demo_code);
+      if(sms_code===null)return;
+    }
+    const reply=await api(path+'/decision',{action,reviewed_recipient,sms_code});
+    if(['executed','accepted','cancelled'].includes(reply.status)) row.parentElement.querySelectorAll('button,input').forEach(control=>control.disabled=true);
+    render(reply);
+  });
+}
+function accounts(){
+  const item=clients.find(c=>String(c.client_id)===$('clients').value);
+  $('accounts').replaceChildren(...(item?.accounts||[]).map(x=>new Option(x,x)));
+}
+$('clients').onchange=accounts;
+$('start').onclick=()=>run(async()=>{
+  const data=await api('/v1/sessions',{client_id:Number($('clients').value),account_number:$('accounts').value});
+  session=data.session_id;sessionClient=data.client_id;
+  $('messages').replaceChildren();$('setup').open=false;$('message').disabled=false;
+  $('shortcuts').hidden=false;
+  $('attachments').hidden=false;
+  const policy=await api('/v1/sessions/'+session+'/settings');
+  $('allowHistory').checked=policy.allow_history;
+  $('paymentLimit').value=(policy.limit_minor/100).toFixed(2);
+  $('safety').hidden=false;
+});
+$('saveSafety').onclick=()=>run(async()=>{
+  if(!session)return;
+  if(!$('paymentLimit').reportValidity() || !$('paymentLimit').value)throw new Error('Укажите лимит в BYN.');
+  const policy=await api('/v1/sessions/'+session+'/settings',{
+    allow_history:$('allowHistory').checked, limit_minor:Math.round(Number($('paymentLimit').value)*100)
+  });
+  bubble('Настройки сохранены. История: '+(policy.allow_history?'включена':'отключена')+
+    '. Лимит: '+(policy.limit_minor/100).toFixed(2)+' BYN.');
+});
+const attachmentTypes={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',heic:'image/heic',heif:'image/heif',
+  m4a:'audio/mp4',mp3:'audio/mpeg',wav:'audio/wav',webm:'audio/webm',ogg:'audio/ogg',mp4:'video/mp4'};
+function attachment(id, path){
+  $(id).onchange=()=>{
+    const file=$(id).files[0];$(id).value='';
+    if(!file)return;
+    const status=$('attachmentStatus');
+    if(busy){status.textContent='Дождитесь завершения текущего запроса и выберите файл снова.';return;}
+    $('recognized').hidden=true;$('recognized').value='';
+    status.textContent='Распознаю '+file.name+'…';
+    run(async()=>{
+      const extension=file.name.split('.').pop().toLowerCase();
+      const mime=attachmentTypes[extension]||file.type;
+      try{
+        const res=await fetch('/v1/media/'+path,{method:'POST',headers:{'Content-Type':mime},body:file});
+        const data=await res.json();
+        if(!res.ok)throw new Error(data.detail||'Не удалось распознать файл.');
+        $('recognized').hidden=false;$('recognized').value=data.text;
+        if(data.suggested_message){
+          $('message').value=data.suggested_message;
+          status.textContent='Текст добавлен в сообщение. Проверьте его перед отправкой.';
+        } else {
+          status.textContent='Текст с фото прочитан. Для запроса укажите получателя или УНП, сумму в BYN и назначение в чате.';
+        }
+      } catch(error) {
+        status.textContent=error.message;
+        throw error;
+      }
+    });
+  };
+}
+attachment('voice','transcribe');
+attachment('photo','recognize-requisites');
+$('chat').onsubmit=e=>{e.preventDefault();const text=$('message').value;if(!busy){$('message').value='';send(text);}};
+buttons($('shortcuts'),[['Баланс',()=>send('Покажи баланс')],['Повторить Альфу',()=>send('Повтори последний платёж ООО Альфа'+(sessionClient===101?' Демо':''))],['Почему?',()=>send('Почему ты так решил?')]]);
+run(async()=>{
+  clients=(await api('/v1/clients')).filter(c=>c.accounts.length);
+  $('clients').replaceChildren(...clients.map(c=>new Option(c.name,c.client_id)));
+  accounts();
+});
+</script>
+</body>
+</html>

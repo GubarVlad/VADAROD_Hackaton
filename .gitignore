@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.DS_Store
+banking-backend/.venv/
+banking-backend/runtime.sqlite
+banking-backend/groq-runtime.sqlite
+banking-backend/__pycache__/
