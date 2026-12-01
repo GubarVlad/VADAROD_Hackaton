@@ -101,7 +101,7 @@ def balance(request: Request, number: str):
 
 @bank.get("/clients/{client}/documents")
 def documents(request: Request, client: int, docType: str = "", statusId: int = 0, dateFrom: str = "",
-              dateTo: str = "", limit: int = 20, offset: int = 0, isFavorite: bool = None):
+              dateTo: str = "", accountNumber: str = "", limit: int = 20, offset: int = 0, isFavorite: bool = None):
     authorize(request, client)
     with db(request) as conn:
         payload(conn,"clients",client)
@@ -115,7 +115,7 @@ def documents(request: Request, client: int, docType: str = "", statusId: int = 
     selected = []
     for doc in docs:
         date = doc_date(attrs(doc))
-        if (docType and doc.get("docType") != docType or statusId and doc["status"]["id"] != statusId
+        if (accountNumber and attrs(doc).get(ACCOUNT) != accountNumber or docType and doc.get("docType") != docType or statusId and doc["status"]["id"] != statusId
                 or dateFrom and date < dateFrom or dateTo and date > dateTo
                 or isFavorite is not None and doc.get("isFavorite",False) != isFavorite):
             continue
@@ -184,6 +184,8 @@ def sign(request: Request, client: int, ident: int):
             raise HTTPException(409,"Сначала отметьте, что сверили реквизиты получателя")
         if amount > limit:
             raise HTTPException(409,f"Платёж {money(amount)} BYN превышает текущий лимит {money(limit)} BYN.")
+        if not fields.get(PURPOSE) or not fields.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT"):
+            raise HTTPException(409,"Черновик сохранён. Для проведения нужны проверенные реквизиты и назначение платежа.")
         changed = conn.execute("UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",
                                (amount,client,fields[ACCOUNT],amount)).rowcount
         if not changed:

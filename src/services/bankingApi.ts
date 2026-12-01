@@ -11,6 +11,8 @@ export interface Session {
 }
 
 export interface PaymentDraft {
+  recipient_unp?: string | null;
+  recipient_bic?: string | null;
   draft_id: string;
   document_id: number;
   recipient: string | null;
@@ -22,6 +24,7 @@ export interface PaymentDraft {
 }
 
 export interface ChatReply {
+  facts?: { suggest_actions?: boolean };
   status:
     | 'answer'
     | 'clarification'
@@ -119,6 +122,11 @@ export const banking = {
       message,
       simulate_bank_error,
     }),
+  edit: (session: string, draft: PaymentDraft, account: string, purpose: string) =>
+    post<PaymentDraft>(`/sessions/${session}/drafts/${draft.draft_id}/edit`, {
+      recipient_account: account, purpose,
+      previous_account: draft.recipient_account || '', previous_purpose: draft.purpose || '',
+    }),
   sms: (session: string, draft: string) =>
     post<SmsChallenge>(`/sessions/${session}/drafts/${draft}/sms`, {}),
   decide: (
@@ -138,9 +146,9 @@ export const banking = {
   saveSettings: (session: string, settings: SafetySettings) =>
     post<SafetySettings>(`/sessions/${session}/settings`, settings),
   audit: (session: string) => request<AuditEvent[]>(`/sessions/${session}/audit`),
-  recognize: (file: File) =>
+  recognize: (file: File, session?: string) =>
     upload(
-      'recognize-requisites',
+      'recognize-requisites' + (session ? '?session_id=' + encodeURIComponent(session) : ''),
       file,
       imageTypes[file.name.split('.').pop()?.toLowerCase() ?? ''] ?? file.type
     ),

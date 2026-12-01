@@ -5,12 +5,34 @@ interface Props {
   draft: PaymentDraft;
   busy: boolean;
   outcome?: 'executed' | 'accepted' | 'cancelled';
+  onSave: (account: string, purpose: string) => Promise<void>;
   onDecision: (action: 'confirm' | 'cancel', reviewed: boolean) => void;
 }
 
-export function ChatPaymentCard({ draft, busy, outcome, onDecision }: Props) {
+export function ChatPaymentCard({ draft, busy, outcome, onSave, onDecision }: Props) {
   const [reviewed, setReviewed] = useState(false);
 
+  const [changes, setChanges] = useState<{ account?: string; purpose?: string }>({});
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const account = changes.account ?? draft.recipient_account ?? '';
+  const purpose = changes.purpose ?? draft.purpose ?? '';
+  const dirty = account !== (draft.recipient_account ?? '') || purpose !== (draft.purpose ?? '');
+  const fieldStyle = 'w-full rounded border-b border-[#b8d9db] bg-transparent py-1 text-[#324046] focus:outline-[#087481]';
+
+  async function saveChanges() {
+    setSaving(true);
+    setError('');
+    try {
+      await onSave(account, purpose);
+      setChanges({});
+      setReviewed(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Ошибка сохранения');
+    } finally {
+      setSaving(false);
+    }
+  }
   return (
     <section
       aria-label="Черновик платежа"
@@ -32,13 +54,29 @@ export function ChatPaymentCard({ draft, busy, outcome, onDecision }: Props) {
         </div>
         <div>
           <dt className="text-[11px] text-[#75838a]">Счёт получателя</dt>
-          <dd className="break-all text-[#324046]">{draft.recipient_account}</dd>
+          <dd>{outcome ? draft.recipient_account : (
+            <input aria-label="Счёт получателя" className={fieldStyle} value={account}
+              placeholder="Введите счёт" disabled={busy || saving} maxLength={64}
+              onChange={e => { setChanges({ ...changes, account: e.target.value }); setError(''); } } />
+          )}</dd>
         </div>
         <div>
           <dt className="text-[11px] text-[#75838a]">Назначение</dt>
-          <dd className="text-[#324046]">{draft.purpose}</dd>
+          <dd>{outcome ? draft.purpose : (
+            <input aria-label="Назначение платежа" className={fieldStyle} value={purpose}
+              placeholder="Введите назначение" disabled={busy || saving} maxLength={250}
+              onChange={e => { setChanges({ ...changes, purpose: e.target.value }); setError(''); } } />
+          )}</dd>
         </div>
+        {draft.recipient_unp && <div><dt className="text-[11px] text-[#75838a]">УНП</dt><dd>{draft.recipient_unp}</dd></div>}
+        {draft.recipient_bic && <div><dt className="text-[11px] text-[#75838a]">БИК</dt><dd>{draft.recipient_bic}</dd></div>}
       </dl>
+
+      {!outcome && dirty && (
+        <button type="button" className="mt-2 text-[#075a65]" disabled={busy || saving || !account.trim() || !purpose.trim()}
+          onClick={saveChanges}>Сохранить изменения</button>
+      )}
+      {error && <p role="alert">{error}</p>}
 
       {draft.recipient_warning && !outcome && (
         <div className="mt-3 rounded-[12px] bg-[#fff4d7] p-2.5 text-[#6d4700] border border-[#f59e0b]/30">
@@ -47,7 +85,7 @@ export function ChatPaymentCard({ draft, busy, outcome, onDecision }: Props) {
             <input
               type="checkbox"
               checked={reviewed}
-              disabled={busy}
+              disabled={busy || saving}
               onChange={(e) => setReviewed(e.target.checked)}
               className="accent-[#087481]"
             />
@@ -73,15 +111,15 @@ export function ChatPaymentCard({ draft, busy, outcome, onDecision }: Props) {
         <div className="mt-3 flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={busy || (!!draft.recipient_warning && !reviewed)}
+            disabled={busy || dirty || saving || !draft.recipient_account || !draft.purpose || (!!draft.recipient_warning && !reviewed)}
             onClick={() => onDecision('confirm', reviewed)}
             className="min-h-[40px] flex-1 rounded-[12px] bg-[#087481] hover:bg-[#06636e] px-3 text-[13px] font-semibold text-white disabled:opacity-50 active:scale-[0.99] transition cursor-pointer"
           >
-            Подтвердить
+            Провести перевод
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || saving}
             onClick={() => onDecision('cancel', false)}
             className="min-h-[40px] rounded-[12px] bg-[#eef6f7] hover:bg-[#e1eff1] px-3.5 text-[13px] font-semibold text-[#075a65] disabled:opacity-50 active:scale-[0.99] transition cursor-pointer"
           >

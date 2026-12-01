@@ -36,22 +36,18 @@ interface Message {
 
 type Outcome = 'executed' | 'accepted' | 'cancelled';
 
-interface SpeechRecognitionInstance {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-  onerror: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
 const iconBtnClass =
   'w-[40px] h-[40px] rounded-full bg-[#eef6f7] text-[#087481] hover:bg-[#dff0f2] flex items-center justify-center active:scale-95 transition disabled:opacity-50 cursor-pointer shrink-0';
 const chipClass =
   'px-3 py-1.5 rounded-full bg-white border border-[#087481]/25 text-[#087481] text-[12px] font-medium hover:bg-[#e1f3f5] active:scale-95 transition shadow-xs disabled:opacity-50 cursor-pointer';
 const controlClass =
   'min-h-[38px] w-full rounded-[10px] border border-[#cbdfe1] bg-white px-2.5 text-[13px] text-[#1a2124] focus:outline-none focus:border-[#087481]';
+
+const suggestedActions = [
+  { label: 'Показать баланс', value: 'Покажи баланс' },
+  { label: 'Последний платёж', value: 'Покажи последний платёж' },
+  { label: 'Открыть черновик', value: 'Открой последний черновик' },
+];
 
 const greeting: Message = {
   id: 0,
@@ -74,13 +70,14 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
   const [limit, setLimit] = useState('2000.00');
   const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({});
   const [recognized, setRecognized] = useState('');
+  const [photoOffer, setPhotoOffer] = useState(false);
   const [recognitionHint, setRecognitionHint] = useState('');
   const [audit, setAudit] = useState<AuditEvent[]>();
 
   // Voice recording state
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
-  const [speechFallbackText, setSpeechFallbackText] = useState('');
+  const [signalDetected, setSignalDetected] = useState(false);
 
   // Camera modal state
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -99,7 +96,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
   const stream = useRef<MediaStream | null>(null);
   const camStream = useRef<MediaStream | null>(null);
   const camVideoRef = useRef<HTMLVideoElement>(null);
-  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const stopMeter = useRef<(() => void) | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const thread = useRef<HTMLDivElement>(null);
   const isOpen = useRef(open);
@@ -118,17 +115,9 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     setCameraOpen(false);
   }
 
-  function stopVoiceRecognition() {
-    try {
-      recognitionRef.current?.stop();
-    } catch {
-      // ignore
-    }
-    recognitionRef.current = null;
-  }
-
   function stopRecording(discard: boolean) {
-    stopVoiceRecognition();
+    stopMeter.current?.();
+    stopMeter.current = null;
     const active = recorder.current;
     if (active && active.state !== 'inactive') {
       if (discard) active.onstop = null;
@@ -229,6 +218,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
       setLimit((saved.limit_minor / 100).toFixed(2));
       setMessages([greeting]);
       setOutcomes({});
+      setPhotoOffer(false);
       setRecognized('');
       setRecognitionHint('');
       setInput('');
@@ -249,6 +239,9 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
         trimmed,
         simulateError
       );
+      setPhotoOffer(false);
+      setRecognitionHint('');
+      if (reply.draft) onDataChanged?.();
       append('assistant', reply.message, reply);
     });
   }
@@ -312,67 +305,29 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
   function extract(kind: 'photo' | 'voice', file: Blob) {
     void run(async () => {
       setShowMedia(true);
+      setPhotoOffer(false);
       setRecognized('');
       setRecognitionHint('');
-      try {
-        const reply =
-          kind === 'photo' && file instanceof File
-            ? await banking.recognize(file)
-            : await banking.transcribe(file);
-        setRecognized(reply.text);
-        if (reply.suggested_message) {
-          setInput(reply.suggested_message);
-          setRecognitionHint('Реквизиты распознаны! Проверьте текст и нажмите отправить.');
-        } else if (reply.text) {
-          const compact = reply.text.replace(/\s+/g, ' ').trim().slice(0, 220);
-          setInput(`Оплати по реквизитам: ${compact}`);
-          setRecognitionHint(
-            'Текст распознан с фото. Уточните сумму/получателя и отправьте.'
-          );
-        }
-      } catch (e) {
-        if (kind === 'voice' && speechFallbackText.trim()) {
-          setRecognized(speechFallbackText.trim());
-          setInput(speechFallbackText.trim());
-          setRecognitionHint('Распознано браузером. Проверьте текст перед отправкой.');
-        } else {
-          throw e;
-        }
+      const reply =
+        kind === 'photo' && file instanceof File
+          ? await banking.recognize(file, session?.session_id)
+          : await banking.transcribe(file);
+      setRecognized(reply.text);
+      if (kind === 'voice') {
+        setInput(reply.suggested_message || reply.text);
+        setRecognitionHint('Проверьте расшифровку и отправьте сообщение.');
+      } else if (reply.text.trim()) {
+        setInput(reply.suggested_message || reply.text.slice(0, 1450));
+        setPhotoOffer(true);
+        setRecognitionHint('Создать черновик перевода по этим реквизитам? Проверьте получателя, сумму и назначение в поле сообщения.');
       }
     });
   }
 
   function startRecording() {
     setShowMedia(false);
-    setSpeechFallbackText('');
+    setSignalDetected(false);
     setRecordSeconds(0);
-
-    // Optional Web Speech API parallel fallback if local Whisper is unavailable
-    const win = window as unknown as {
-      SpeechRecognition?: new () => SpeechRecognitionInstance;
-      webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
-    };
-    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (SpeechRec) {
-      try {
-        const rec = new SpeechRec();
-        rec.lang = 'ru-RU';
-        rec.interimResults = true;
-        rec.continuous = true;
-        rec.onresult = (event) => {
-          let full = '';
-          for (let i = 0; i < event.results.length; i++) {
-            full += event.results[i][0].transcript + ' ';
-          }
-          setSpeechFallbackText(full.trim());
-        };
-        rec.onerror = () => {};
-        rec.start();
-        recognitionRef.current = rec;
-      } catch {
-        // ignore
-      }
-    }
 
     void run(async () => {
       if (
@@ -389,12 +344,33 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
       stream.current = media;
       try {
         const active = new MediaRecorder(media);
+        let monitored = false;
+        let audibleFrames = 0;
+        // Use the recorder's stream for metering so only one service captures the microphone.
+        if (typeof AudioContext !== 'undefined') {
+          const context = new AudioContext();
+          const analyser = context.createAnalyser();
+          context.createMediaStreamSource(media).connect(analyser);
+          const samples = new Float32Array(analyser.fftSize);
+          void context.resume().catch(() => {});
+          const timer = window.setInterval(() => {
+            if (context.state !== 'running') return;
+            monitored = true;
+            analyser.getFloatTimeDomainData(samples);
+            const power = samples.reduce((sum, v) => sum + v * v, 0) / samples.length;
+            if (power > 0.000001 && ++audibleFrames === 2) setSignalDetected(true);
+          }, 50);
+          stopMeter.current = () => { clearInterval(timer); void context.close().catch(() => {}); };
+        }
         const chunks: Blob[] = [];
         active.ondataavailable = (event) => {
           if (event.data.size) chunks.push(event.data);
         };
         active.onstop = () => {
-          if (chunks.length && isOpen.current) {
+          if (!isOpen.current) return;
+          if (!chunks.length || (monitored && audibleFrames < 2)) {
+            setError('В записи не слышно голоса. Проверьте выбранный микрофон и повторите запись.');
+          } else {
             extract('voice', new Blob(chunks, { type: active.mimeType }));
           }
         };
@@ -689,6 +665,8 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
           <div className="space-y-3" aria-live="polite">
             {messages.map((message) => {
               const reply = message.reply;
+              const options = message.id === greeting.id || reply?.facts?.suggest_actions
+                ? suggestedActions : reply?.options;
               const isUser = message.role === 'user';
               return (
                 <div
@@ -727,14 +705,14 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                     ) : null}
                   </div>
 
-                  {reply?.options.length ? (
+                  {options?.length ? (
                     <div className="mt-2 flex flex-wrap gap-1.5">
-                      {reply.options.map((option) => (
+                      {options.map((option) => (
                         <button
                           key={option.value}
                           type="button"
                           className={chipClass}
-                          disabled={busy}
+                          disabled={busy || !session || recording}
                           onClick={() => send(option.value, option.label)}
                         >
                           {option.label}
@@ -748,6 +726,13 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                       draft={reply.draft}
                       busy={busy}
                       outcome={outcomes[reply.draft.draft_id]}
+                      onSave={async (account, purpose) => {
+                        if (!session || !reply.draft) throw new Error('Откройте чат заново.');
+                        const updated = await banking.edit(session.session_id, reply.draft, account, purpose);
+                        setMessages(list => list.map(item => item.reply?.draft?.draft_id === updated.draft_id && item.reply
+                          ? { ...item, reply: { ...item.reply, draft: updated } } : item));
+                        onDataChanged?.();
+                      }}
                       onDecision={(action, reviewed) =>
                         decide(reply.draft!.draft_id, action, reviewed)
                       }
@@ -844,6 +829,13 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
             {recognitionHint && (
               <p className="text-[12px] text-[#087481]">{recognitionHint}</p>
             )}
+            {photoOffer && (
+              <button type="button" disabled={busy || recording || !session || !input.trim()}
+                className="rounded-[10px] bg-[#075a65] px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+                onClick={() => send(('Создай черновик перевода. ' + input.trim()).slice(0, 1500))}>
+                Создать черновик по реквизитам
+              </button>
+            )}
             {recognized && (
               <details
                 open
@@ -877,7 +869,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                   {mm}:{ss}
                 </span>
                 <span className="text-[12px] text-[#546269] truncate">
-                  {speechFallbackText || 'Идёт запись…'}
+                  {signalDetected ? 'Есть звук' : 'Говорите…'}
                 </span>
               </div>
 

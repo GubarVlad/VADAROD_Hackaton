@@ -9,6 +9,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from bank import db
 from intent_provider import GroqIntentProvider
 
 router = APIRouter(prefix="/v1/media", tags=["Вложения"])
@@ -94,11 +95,14 @@ async def transcribe(request: Request):
 
 
 def suggest(text):
+    # When both parties are printed, use only the recipient section for identifiers.
+    section = re.split(r"(?im)^\s*(?:получатель|бенефициар)\s*[:–-]\s*",text,maxsplit=1)[-1]
+    section = re.split(r"(?im)^\s*(?:плательщик|отправитель)\s*[:–-]",section,maxsplit=1)[0]
     flat = " ".join(text.split())
-    unp = re.search(r"\bУНП\s*[:№]?\s*(\d{9})\b", flat, re.I)
-    iban = re.search(r"\b(BY\d{2}[A-Z0-9]{24})\b", flat, re.I)
-    org = re.search(r"((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО)\s+[«\"']?[А-Яа-яЁёA-Za-z0-9\- ]{2,40}[»\"']?)", flat)
-
+    unp = re.search(r"\bУНП\s*[:№]?\s*(\d{9})\b",section,re.I)
+    iban = re.search(r"\b(BY\d{2}(?:[ \t]*[A-Z0-9]){24})\b",section,re.I)
+    bic = re.search(r"\b(?:БИК|BIC|SWIFT)\s*[:№]?\s*([A-Z]{4}BY[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b",section,re.I)
+    org = re.search(r"""\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО)[ \t]+(?:«[^»\n]+»|"[^"\n]+"|[^,;:\n]+?))(?=\s*(?:[,;\n]|$|УНП\b|IBAN\b|БИК\b))""",section,re.I)
     amount = (
         re.search(r"\b(?:итого(?: к оплате)?|сумма(?: к оплате)?|к оплате)\s*[:=]?\s*(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?)", flat, re.I)
         or re.search(r"\b(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*(?:BYN\b|бел\.?\s*руб\.?|руб\.?)", flat, re.I)
@@ -116,12 +120,14 @@ def suggest(text):
                 break
 
     parts = []
-    if unp:
-        parts.append(f"Оплати получателю УНП {unp[1]}")
-    elif org:
+    if org:
         parts.append(f"Оплати {org[1].strip()}")
-    elif iban:
-        parts.append(f"Оплати на счёт {iban[1].upper()}")
+    if unp:
+        parts.append(("УНП " if parts else "Оплати получателю УНП ") + unp[1])
+    if iban:
+        parts.append(("IBAN " if parts else "Оплати на счёт ") + "".join(iban[1].split()).upper())
+    if bic:
+        parts.append("БИК " + bic[1].upper())
 
     if amount:
         clean_amt = amount[1].replace(" ", "").replace("\u00a0", "").replace(",", ".")
@@ -138,7 +144,7 @@ def suggest(text):
 
 @router.post("/recognize-requisites", response_model=Extraction,
              openapi_extra={"requestBody":{"required":True,"content":{'image/jpeg': {'schema': {'type': 'string', 'format': 'binary'}}, 'image/png': {'schema': {'type': 'string', 'format': 'binary'}}, 'image/heic': {'schema': {'type': 'string', 'format': 'binary'}}}}})
-async def recognize(request: Request):
+async def recognize(request: Request, session_id: str = ""):
     content_type = request.headers.get("content-type", "").split(";")[0]
     suffix = {"image/jpeg":".jpg","image/png":".png","image/heic":".heic","image/heif":".heif"}.get(content_type)
     if not suffix:
@@ -173,4 +179,11 @@ async def recognize(request: Request):
     text = stdout.decode(errors="replace").strip()
     if process.returncode or not text:
         raise HTTPException(422, "Не удалось прочитать реквизиты. Попробуйте более чёткий снимок.")
-    return Extraction(text=text[:12000], suggested_message=suggest(text))
+    requisites = suggest(text)
+    if session_id:
+        with db(request) as conn:
+            if not conn.execute("SELECT 1 FROM sessions WHERE id=?",(session_id,)).fetchone():
+                raise HTTPException(404,"Сессия не найдена")
+            conn.execute("INSERT INTO chat_invoice VALUES(?,?,NULL) ON CONFLICT(session) DO UPDATE SET requisites=excluded.requisites,draft=NULL",
+                         (session_id,requisites))
+    return Extraction(text=text[:12000], suggested_message=requisites)
