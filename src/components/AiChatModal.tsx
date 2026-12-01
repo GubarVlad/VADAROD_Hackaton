@@ -70,6 +70,8 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
   const [showSetup, setShowSetup] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [pastSessions, setPastSessions] = useState<SessionSummary[]>([]);
+  const [pdfFile, setPdfFile] = useState<File>();
+  const [pdfPage, setPdfPage] = useState(1);
   const [showMedia, setShowMedia] = useState(false);
   const [allowHistory, setAllowHistory] = useState(true);
   const [allowBalance, setAllowBalance] = useState(true);
@@ -337,24 +339,31 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     setOnboardingDone(true);
   }
 
-  function extract(kind: 'photo' | 'voice', file: Blob) {
+  function extract(kind: 'photo' | 'voice', file: Blob, page = 1) {
     void run(async () => {
       setShowMedia(true);
+      setPdfFile(file instanceof File && /\.pdf$/i.test(file.name) ? file : undefined);
+      setPdfPage(page);
       setPhotoOffer(false);
       setRecognized('');
       setRecognitionHint('');
+      if (kind === 'photo') setInput('');
       const reply =
         kind === 'photo' && file instanceof File
-          ? await banking.recognize(file, session?.session_id)
+          ? await banking.recognize(file, session?.session_id, page)
           : await banking.transcribe(file);
       setRecognized(reply.text);
       if (kind === 'voice') {
         setInput(reply.suggested_message || reply.text);
         setRecognitionHint('Проверьте расшифровку и отправьте сообщение.');
       } else if (reply.text.trim()) {
-        setInput(reply.suggested_message || reply.text.slice(0, 1450));
+        setInput(reply.suggested_message || '');
+        if (!reply.suggested_message) {
+          setRecognitionHint('Текст прочитан, но реквизиты не выделились. Снимите крупнее блок получателя или впишите название и сумму в поле сообщения.');
+        }
         setPhotoOffer(true);
-        setRecognitionHint(reply.sources?.length ? 'IBAN со снимка: «' + reply.sources[0].line + '» (x=' + reply.sources[0].x + ', y=' + reply.sources[0].y + '). Проверьте реквизиты.' : 'Создать черновик перевода по этим реквизитам? Проверьте получателя, сумму и назначение в поле сообщения.');
+        if (!reply.suggested_message) return;
+        setRecognitionHint(reply.notice || (reply.sources?.length ? 'IBAN со снимка: «' + reply.sources[0].line + '» (x=' + reply.sources[0].x + ', y=' + reply.sources[0].y + '). Проверьте реквизиты.' : 'Создать черновик перевода по этим реквизитам? Проверьте получателя, сумму и назначение в поле сообщения.'));
       }
     });
   }
@@ -1024,13 +1033,13 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
 
               <label className="relative inline-flex items-center gap-1.5 rounded-[10px] bg-[#eef6f7] hover:bg-[#e0eff1] px-2.5 py-2 text-[12px] font-medium text-[#075a65] cursor-pointer">
                 <Camera className="size-4" />
-                Фото реквизитов
+                Фото или PDF
                 <input
                   type="file"
-                  aria-label="Фото реквизитов"
+                  aria-label="Фото или PDF с реквизитами"
                   className="absolute inset-0 w-full opacity-0 cursor-pointer"
                   disabled={busy || recording}
-                  accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif"
+                  accept=".pdf,application/pdf,image/jpeg,image/png,image/heic,image/heif,.heic,.heif"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     e.target.value = '';
@@ -1067,6 +1076,15 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
               </button>
             </div>
 
+            {pdfFile && (
+              <div className="flex items-center gap-2 text-sm">
+                <label>Страница PDF <input aria-label="Страница PDF" type="number" min={1}
+                  className="w-16 rounded border p-1" value={pdfPage || ''}
+                  onChange={e => setPdfPage(Number(e.target.value))} /></label>
+                <button disabled={busy || !Number.isInteger(pdfPage) || pdfPage < 1} type="button"
+                  onClick={() => extract('photo', pdfFile, pdfPage)}>Распознать страницу</button>
+              </div>
+            )}
             {recognitionHint && (
               <p className="text-[12px] text-[#087481]">{recognitionHint}</p>
             )}

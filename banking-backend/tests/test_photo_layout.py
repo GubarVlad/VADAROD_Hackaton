@@ -39,3 +39,17 @@ def test_two_columns_and_amount_followup(tmp_path, monkeypatch):
         assert draft["recipient_account"] == data["sources"][0]["value"]
         assert "АРМИ" in draft["recipient"] and draft["amount"] == "30.00"
         assert count() == before + 1
+
+
+def test_foreign_account_validation():
+    from layout_ocr import foreign_iban_card, russian_card
+    from fastapi import HTTPException
+    import pytest
+    text = "Beneficiary: Example Company\nIBAN: DE89370400440532013000\nBIC: COBADEFFXXX"
+    assert foreign_iban_card(text)["account"] == "DE89370400440532013000"
+    with pytest.raises(HTTPException):
+        foreign_iban_card(text.replace("DE89","DE00"))
+    sample = ("ИНДИВИДУАЛЬНЫЙ ПРЕДПРИНИМАТЕЛЬ\nИванов Иван Иванович\nОГРНИП\n"
+              "40802000000000000123\n30101000000000000456\nБИК\n044525716\n772470642050")
+    card = russian_card(sample)
+    assert card["account"].startswith("408") and card["correspondent"].startswith("301")

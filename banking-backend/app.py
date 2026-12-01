@@ -88,6 +88,8 @@ async def startup(app):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(payment_settings)").fetchall()}
         if "allow_balance" not in cols:
             conn.execute("ALTER TABLE payment_settings ADD COLUMN allow_balance INTEGER NOT NULL DEFAULT 1")
+        if "metadata" not in {r[1] for r in conn.execute("PRAGMA table_info(chat_invoice)")}:
+            conn.execute("ALTER TABLE chat_invoice ADD COLUMN metadata TEXT DEFAULT '{}'")
         if "allow_payments" not in cols:
             conn.execute("ALTER TABLE payment_settings ADD COLUMN allow_payments INTEGER NOT NULL DEFAULT 1")
     with connect(f"file:{ROOT / 'knowledge.sqlite'}?mode=ro",uri=True) as conn:
@@ -163,6 +165,7 @@ class DocumentView(BaseModel):
     amount: Optional[str] = None
     purpose: Optional[str] = None
     account_number: Optional[str] = None
+    photo_details: dict = Field(default_factory=dict)
     recipient_unp: Optional[str] = None
     recipient_bic: Optional[str] = None
     recipient_account: Optional[str] = None
@@ -357,7 +360,7 @@ def view(doc):
     values = attrs(doc)
     return {"document_id":doc["id"],"date":doc_date(values),"recipient":values.get(RECIPIENT),
             "amount":values.get(AMOUNT),"purpose":values.get(PURPOSE),"account_number":values.get(ACCOUNT),
-            "recipient_unp":values.get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"),
+            "photo_details":json.loads(values.get("PHOTO_DETAILS") or "{}"),"recipient_unp":values.get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"),
             "recipient_bic":values.get("COMMON_COLUMNS_CONTRAGENT_BANK_BIC"),
             "recipient_account":values.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT"),
             "currency":"BYN","bank_status":doc["status"]["name"]}
@@ -396,7 +399,7 @@ def edit_draft(request: Request, ident: str, draft_id: str, body: DraftEdit):
     ctx = session(request,ident)
     account = "".join(body.recipient_account.split()).upper()
     purpose = body.purpose.strip()
-    if not re.fullmatch(r"BY[0-9]{2}[A-Z0-9]{24}",account) or not purpose:
+    if not purpose:
         raise HTTPException(422,"Укажите белорусский счёт из 28 символов и назначение платежа.")
     with db(request) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -411,6 +414,12 @@ def edit_draft(request: Request, ident: str, draft_id: str, body: DraftEdit):
         if (old["recipient_account"] or "",old["purpose"] or "") != (body.previous_account,body.previous_purpose):
             raise HTTPException(409,"Черновик уже изменился. Откройте его заново.")
         values = attrs(doc)
+        details = old["photo_details"]
+        if details.get("route") in {"RU","IBAN"}:
+            if account!=details["account"]:
+                raise HTTPException(422,"Для смены зарубежного счёта загрузите новые реквизиты.")
+        elif not re.fullmatch(r"BY[0-9]{2}[A-Z0-9]{24}",account):
+            raise HTTPException(422,"Введите полный белорусский IBAN из 28 символов.")
         if old["recipient_account"] != account:
             values.pop("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER",None)
             values.pop("COMMON_COLUMNS_CONTRAGENT_BANK_BIC",None)
@@ -438,7 +447,7 @@ async def chat(request: Request, ident: str, body: ChatIn):
     ctx = session(request,ident)
     with db(request) as conn:
         turns = conn.execute("SELECT question,answer FROM chat_turns WHERE session=? ORDER BY id DESC LIMIT 12",(ident,)).fetchall()
-        invoice = conn.execute("SELECT requisites,draft FROM chat_invoice WHERE session=?",(ident,)).fetchone()
+        invoice = conn.execute("SELECT requisites,draft,metadata FROM chat_invoice WHERE session=?",(ident,)).fetchone()
     result = await handle_message(request,ident,body,ctx,turns,invoice)
     with db(request) as conn:
         conn.execute("INSERT INTO chat_turns(session,question,answer) VALUES(?,?,?)",(ident,body.message,result.message))
@@ -485,7 +494,8 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         text = "Создай черновик. " + pending["request_text"] + ", " + supplied_amount[1] + " BYN"
         request.state.resolved_message = text
         lower = text.casefold().replace("ё","е")
-    if (refers_to_invoice or preview) and invoice and invoice["requisites"]:
+    exact_photo = invoice and invoice["requisites"] and text in (invoice["requisites"], "Создай черновик перевода. "+invoice["requisites"])
+    if (refers_to_invoice or preview or exact_photo) and invoice and invoice["requisites"]:
         if invoice["draft"]:
             with db(request) as conn:
                 saved = conn.execute("SELECT document,decision,warning FROM approvals JOIN draft_safety ON draft=public_id WHERE public_id=? AND approvals.session=?",
@@ -572,8 +582,11 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
             history.extend([{"role":"user","content":question},{"role":"assistant","content":answer}])
         if invoice:
             history.append({"role":"user","content":"Ранее приложенное фото, извлечённые данные: "+invoice["requisites"]})
-        parsed = await provider.classify(text,pending.get("intent"),request.app.state.catalog,history,permissions=permissions_info,db_context=db_context)
-        intent = parsed.model_dump()
+        if text.casefold().startswith("создай черновик перевода.") or continuation:
+            intent = dict(intent="payment",recipient="",amount="",date_from="",date_to="",purpose="")
+        else:
+            parsed = await provider.classify(text,pending.get("intent"),request.app.state.catalog,history,permissions=permissions_info,db_context=db_context)
+            intent = parsed.model_dump()
         emit_event(session_id=ident, trace_id=trace, step="knowledge_lookup", status=200, detail="Сверка с базой знаний и каталогом операций")
         log(request,ident,trace,provider.audit_step,200,int((time.monotonic()-start)*1000), detail=f"Интент: {intent['intent']} | Получатель: {intent.get('recipient') or '—'} | Сумма: {intent.get('amount') or '—'}")
     except (httpx.HTTPError,ValueError,KeyError) as error:
@@ -784,12 +797,23 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                     })
             cp = matches[0] if matches else {}
             name = cp.get("name") or (name_match[1].strip() if name_match else None)
+            labeled = re.search(r"оплати получателю:\s*([^,]+(?:, (?!\d)[^,]+)*)",text,re.I)
+            if labeled:
+                name = labeled[1].strip()
+                if not ibans:
+                    cp = {}
             if name and "»" in name: name = name.split("»",1)[0]+"»"
             unp = next(iter(unps),cp.get("unp",""))
             account = re.sub(r"\s+", "", next(iter(ibans),cp.get("account",""))).upper()
             bic = bic_match[1].upper() if bic_match else cp.get("bic","")
             if not purpose and cp.get("last_purpose"):
                 purpose = cp["last_purpose"]
+            photo = json.loads(invoice["metadata"] or "{}") if invoice and invoice["requisites"] and invoice["requisites"] in text else {}
+            if photo.get("route") in {"RU","IBAN"}:
+                name, account, bic = photo["recipient"],photo["account"],photo["bic"]
+                cp, unp, known_accounts = {}, "", []
+            elif photo.get("route")=="BY-budget":
+                cp, account, unp, known_accounts = {}, "", "", []
             if not name or not amount_text:
                 missing = []
                 if not name: missing.append("название получателя")
@@ -797,7 +821,7 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                 return finish(request,ctx,reply("clarification","Укажите "+" и ".join(missing)+"."),
                               {"intent":"payment","amount":amount_text,"purpose":purpose,"counterparty":cp.get("counterparty_id"),
                                "request_text":text,"invoice":invoice["requisites"] if invoice and invoice["requisites"] in text else None})
-            if account and not validate_iban(account):
+            if account and photo.get("route") not in {"RU","IBAN"} and not validate_iban(account):
                 return finish(request,ctx,reply("error","Некорректный формат IBAN получателя. Проверьте реквизиты.",
                                                 risk_assessment=RiskAssessment(level="RED", warnings=["Невалидный IBAN"], block_reason="Невалидный IBAN")))
             if unp and not validate_unp(unp):
@@ -850,6 +874,7 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
             warning = " ".join(risk.warnings) if risk.warnings else None
             fields = {ACCOUNT:ctx["account"],RECIPIENT:name,AMOUNT:money(amount),PURPOSE:purpose or "",DATE:FIXTURE_DAY,
                       "COMMON_COLUMNS_CONTRAGENT_ACCOUNT":account,"COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER":unp}
+            if photo: fields["PHOTO_DETAILS"] = json.dumps(photo,ensure_ascii=False)
             if bic: fields["COMMON_COLUMNS_CONTRAGENT_BANK_BIC"] = bic
             prep_steps = ["Реквизиты автоматически подтянуты из БД" if cp else "Получатель подготовлен"]
             return await make_draft(fields, prep_steps, warning=warning, contact=contact, risk=risk, known_accounts=known_accounts)

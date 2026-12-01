@@ -88,6 +88,12 @@ export function ChatPaymentCard({ draft, busy, outcome, onSave, onDecision }: Pr
               onChange={e => { setChanges({ ...changes, purpose: e.target.value }); setError(''); } } />
           )}</dd>
         </div>
+        {draft.photo_details?.route === 'IBAN' && <div><dt>Тип операции</dt><dd>Учебный международный перевод, списание в BYN</dd></div>}
+        {draft.photo_details?.route === 'RU'  && <>
+          <div><dt>Тип операции</dt><dd>Учебный перевод в Россию, списание в BYN</dd></div>
+          <div><dt>ИНН</dt><dd>{draft.photo_details.inn || 'Не распознан'}</dd></div>
+          <div><dt>Корреспондентский счёт</dt><dd>{draft.photo_details.correspondent || 'Не распознан'}</dd></div>
+        </>}
         {draft.recipient_unp && <div><dt className="text-[11px] text-[#75838a]">УНП</dt><dd>{draft.recipient_unp}</dd></div>}
         {draft.recipient_bic && <div><dt className="text-[11px] text-[#75838a]">БИК</dt><dd>{draft.recipient_bic}</dd></div>}
       </dl>

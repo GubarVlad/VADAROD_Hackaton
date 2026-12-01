@@ -19,6 +19,7 @@ export interface SessionSummary {
 }
 
 export interface PaymentDraft {
+  photo_details?: { route?: string; inn?: string; correspondent?: string };
   recipient_unp?: string | null;
   recipient_bic?: string | null;
   draft_id: string;
@@ -72,6 +73,7 @@ export interface AuditEvent {
 }
 
 export interface Recognition {
+  notice?: string;
   sources?: {value: string; line: string; x: number; y: number}[];
   text: string;
   suggested_message: string;
@@ -116,6 +118,7 @@ function upload(path: string, file: Blob, contentType: string) {
 }
 
 const imageTypes: Record<string, string> = {
+  pdf: 'application/pdf',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
@@ -170,9 +173,9 @@ export const banking = {
   saveSettings: (session: string, settings: SafetySettings) =>
     post<SafetySettings>(`/sessions/${session}/settings`, settings),
   audit: (session: string) => request<AuditEvent[]>(`/sessions/${session}/audit`),
-  recognize: (file: File, session?: string) =>
+  recognize: (file: File, session?: string, page = 1) =>
     upload(
-      'recognize-requisites' + (session ? '?session_id=' + encodeURIComponent(session) : ''),
+      'recognize-requisites?page=' + page + (session ? '&session_id=' + encodeURIComponent(session) : ''),
       file,
       imageTypes[file.name.split('.').pop()?.toLowerCase() ?? ''] ?? file.type
     ),

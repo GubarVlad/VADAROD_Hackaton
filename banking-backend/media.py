@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -20,6 +21,7 @@ class Extraction(BaseModel):
     text: str
     suggested_message: str = ""
     sources: list[dict] = []
+    notice: str = ""
 
 
 class ExtractedRequisites(BaseModel):
@@ -238,35 +240,120 @@ async def _run_ocr(cmd: list[str]) -> str:
 
 
 @router.post("/recognize-requisites", response_model=Extraction,
-             openapi_extra={"requestBody":{"required":True,"content":{'image/jpeg': {'schema': {'type': 'string', 'format': 'binary'}}, 'image/png': {'schema': {'type': 'string', 'format': 'binary'}}, 'image/heic': {'schema': {'type': 'string', 'format': 'binary'}}}}})
-async def recognize(request: Request, session_id: str = ""):
+             openapi_extra={"requestBody":{"required":True,"content":{'application/pdf': {'schema': {'type': 'string', 'format': 'binary'}}, 'image/jpeg': {'schema': {'type': 'string', 'format': 'binary'}}, 'image/png': {'schema': {'type': 'string', 'format': 'binary'}}, 'image/heic': {'schema': {'type': 'string', 'format': 'binary'}}}}})
+async def recognize(request: Request, session_id: str = "", page: int = 1):
     content_type = request.headers.get("content-type", "").split(";")[0]
-    suffix = {"image/jpeg":".jpg","image/png":".png","image/heic":".heic","image/heif":".heif"}.get(content_type)
+    suffix = {"application/pdf":".pdf","image/jpeg":".jpg","image/png":".png","image/heic":".heic","image/heif":".heif"}.get(content_type)
     if not suffix:
-        raise HTTPException(415, "Выберите JPEG, PNG или HEIC")
-    from layout_ocr import recipient_layout
+        raise HTTPException(415, "Выберите PDF, JPEG, PNG или HEIC")
+    from layout_ocr import recipient_layout, blue_form_image, russian_card, foreign_iban_card
+    metadata = {}
+    notice = ""
     binary = os.environ.get("TESSERACT_CMD") or shutil.which("tesseract")
     if not binary:
         raise HTTPException(503,"Установите Tesseract 5 на сервер или запустите backend в Docker.")
-    data = await upload(request, 8 * 1024 * 1024)
+    if session_id:
+        with db(request) as conn:
+            if not conn.execute("SELECT 1 FROM sessions WHERE id=?",(session_id,)).fetchone():
+                raise HTTPException(404,"Сессия не найдена")
+            conn.execute("DELETE FROM chat_invoice WHERE session=?", (session_id,))
+            conn.execute("UPDATE sessions SET context=json_remove(context,'$.pending') WHERE id=?", (session_id,))
+    data = await upload(request, (20 if suffix == ".pdf" else 8) * 1024 * 1024)
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / ("requisites" + suffix)
         path.write_bytes(data)
+        page_note = ""
+        if suffix == ".pdf":
+            import pypdfium2 as pdfium
+            try:
+                with pdfium.PdfDocument(data) as document:
+                    if not 1 <= page <= len(document):
+                        raise HTTPException(422,f"В PDF страниц: {len(document)}. Выберите страницу с реквизитами.")
+                    sheet = document[page-1]
+                    width,height = sheet.get_size()
+                    if min(width,height)<=0:
+                        raise HTTPException(422,"Некорректный размер страницы PDF.")
+                    bitmap = sheet.render(scale=min(3,3200/max(width,height)))
+                    path = Path(temp)/"pdf-page.png"
+                    bitmap.to_pil().save(path)
+                    page_note = f"PDF: страница {page} из {len(document)}. "
+            except pdfium.PdfiumError as exc:
+                raise HTTPException(422,"Не удалось открыть PDF. Проверьте файл и снимите пароль, если он установлен.") from exc
+        from PIL import Image, ImageOps, UnidentifiedImageError
+        try:
+            with Image.open(path) as original:
+                if original.width*original.height > 32_000_000:
+                    raise HTTPException(413,"Снимок слишком большой. Пришлите фрагмент с реквизитами.")
+                normalized = ImageOps.exif_transpose(original).convert("RGB")
+                normalized.thumbnail((3200,3200))
+                path = Path(temp)/"page.png"
+                normalized.save(path)
+        except (UnidentifiedImageError,OSError) as exc:
+            raise HTTPException(422,"Не удалось декодировать фото. Экспортируйте его в PNG или JPEG.") from exc
         tsv = await _run_ocr([binary,str(path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
                               "-l","rus+eng","--psm","6","-c","tessedit_create_tsv=1"])
         latin_tsv = await _run_ocr([binary,str(path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
                                    "-l","eng","--psm","6","-c","tessedit_create_tsv=1"])
-    text,section,sources = recipient_layout(tsv,latin_tsv)
+        form_message = ""
+        colored = Path(temp)/"values.png"
+        if blue_form_image(path,colored):
+            values = await _run_ocr([binary,str(colored),"stdout","--tessdata-dir",str(ROOT/"tessdata"),"-l","rus+eng","--psm","6"])
+            rows = values.splitlines()
+            accounts = [i for i,line in enumerate(rows) if re.match(r"^BY[0-9O]{2}[A-Z]{4}",line,re.I)]
+            amount = re.search(r"(?m)^BYN\s+(\d+[.,]\d{2})$",values)
+            # Only use the distinct treasury beneficiary on a masked two-account form.
+            if len(accounts)==2 and accounts[1]>0 and amount and "*" in values:
+                candidate = rows[accounts[1]-1].strip()
+                full = Path(temp)/"labels.png"
+                from PIL import Image
+                with Image.open(path) as original:
+                    original.resize((original.width*3,original.height*3),Image.Resampling.LANCZOS).save(full)
+                labels = await _run_ocr([binary,str(full),"stdout","--tessdata-dir",str(ROOT/"tessdata"),"-l","rus+eng","--psm","6"])
+                from difflib import SequenceMatcher
+                beneficiary = re.search(r"(?im)^.{0,3}бенеф[а-я]+[: ]+(.+)$",labels)
+                if beneficiary and SequenceMatcher(None,candidate.casefold(),beneficiary[1].casefold()).ratio()>0.75:
+                    form_message = f"Оплати получателю: {candidate}, {amount[1]} BYN"
+                    purpose = re.search(r"(?im)^.{0,3}назначение плат[а-я]+[ :|]+(.+)$",labels)
+                    if purpose:
+                        form_message += ", назначение: "+purpose[1].strip()
+        text,section,sources = recipient_layout(tsv,latin_tsv)
+        if not sources:
+            sparse = await _run_ocr([binary,str(path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
+                                     "-l","rus+eng","--psm","11"])
+            card = russian_card(sparse) or foreign_iban_card(section)
+            if card:
+                metadata = card
+                form_message = f"Оплати получателю: {card['recipient']}, счёт {card['account']}"
+                notice = "Зарубежный счёт. Для учебного перевода укажите сумму списания в BYN. Конвертация не моделируется."
+                text = sparse
+    section = re.sub(r"\bиндивидуальный\s+предприниматель\s*[:–-]?\s*", "ИП ", section, flags=re.I)
+    section = re.sub(r"\bобщество\s+с\s+ограниченной\s+ответственностью\s*", "ООО ", section, flags=re.I)
+    act = re.search(r"(?im)^исполнитель:",section)
+    if act:
+        # Printed legal names often wrap onto the next line inside a pair of quotes.
+        section = re.sub(r'(ООО\s+["«])([^"»]{1,160})(["»])',
+                         lambda m: "ООО «"+" ".join(m[2].split())+"»",section)
+        total = re.search(r"(?im)^итого\s*:.*?\b(\d+[,.]\d{2})\s*[| ]*$",text)
+        if total and re.search(r"беларус|белорус|\bBYN\b|\bBY\d{2}",section,re.I):
+            section += "\nСумма: "+total[1]+" BYN"
+        notice = "Акт: получатель взят из колонки исполнителя. Проверьте сумму, счёт и назначение."
     requisites = suggest(section)
     # Only a complete, spatially attributable IBAN may reach the draft.
     requisites = re.sub(r"(?:, IBAN |Оплати на счёт )BY[A-Z0-9]+", "", requisites)
     if sources:
         requisites = ("Оплати на счёт " + sources[0]["value"] if not requisites else
                       "IBAN " + sources[0]["value"] + ", " + requisites)
+    if form_message:
+        requisites = form_message
+        sources = []
+        if not notice:
+            notice = "Бюджетный бланк. Счёт бенефициара скрыт. Введите полный IBAN и сверьте назначение."
+            metadata = {"route":"BY-budget"}
+
     if session_id:
         with db(request) as conn:
             if not conn.execute("SELECT 1 FROM sessions WHERE id=?",(session_id,)).fetchone():
                 raise HTTPException(404,"Сессия не найдена")
-            conn.execute("INSERT INTO chat_invoice VALUES(?,?,NULL) ON CONFLICT(session) DO UPDATE SET requisites=excluded.requisites,draft=NULL",
-                         (session_id,requisites))
-    return Extraction(text=text[:12000], suggested_message=requisites,sources=sources)
+            conn.execute("INSERT INTO chat_invoice(session,requisites,draft,metadata) VALUES(?,?,NULL,?) ON CONFLICT(session) DO UPDATE SET requisites=excluded.requisites,draft=NULL,metadata=excluded.metadata",
+                         (session_id,requisites,json.dumps(metadata,ensure_ascii=False)))
+    return Extraction(text=text[:12000], suggested_message=requisites,sources=sources,notice=(page_note+notice).strip())

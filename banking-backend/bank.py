@@ -188,6 +188,9 @@ def sign(request: Request, client: int, ident: int):
             raise HTTPException(409,f"Платёж {money(amount)} BYN превышает текущий лимит {money(limit)} BYN.")
         if not fields.get(PURPOSE) or not fields.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT"):
             raise HTTPException(409,"Черновик сохранён. Для проведения нужны проверенные реквизиты и назначение платежа.")
+        details = json.loads(fields.get("PHOTO_DETAILS") or "{}")
+        if details.get("route")=="RU" and not all(details.get(k) for k in ("account","inn","bic","correspondent")):
+            raise HTTPException(409,"Неполные российские реквизиты: нужны счёт, ИНН, БИК и корреспондентский счёт.")
         changed = conn.execute("UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",
                                (amount,client,fields[ACCOUNT],amount)).rowcount
         if not changed:
