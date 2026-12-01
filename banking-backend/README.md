@@ -2,7 +2,7 @@
 
 ## Запуск
 
-Нужны Python 3.9+ и локальная Ollama. В Ollama один раз загрузите модель командой `ollama pull qwen3:1.7b` и оставьте сервис запущенным. Python-бэкенд обращается к Ollama на 127.0.0.1:11434.
+Для демо нужны Python, доступ к Groq API и серверные переменные GROQ_API_KEY (чат) и GROQ_AUDIO_API_KEY (голос). Для фото установите Tesseract или используйте Docker по инструкции ниже.
 
 Из каталога с app.py выполните:
 
@@ -47,9 +47,8 @@ Swagger открыт по адресу http://127.0.0.1:18600/docs. Для фр�
 
 Сервер выбирает провайдер при запуске. Реализации находятся в `intent_provider.py` и возвращают одинаковый `ParsedIntent`.
 
-- `INTENT_PROVIDER=ollama` используется по умолчанию. `OLLAMA_MODEL` по умолчанию равен `qwen3:1.7b`, адрес задаёт `OLLAMA_BASE_URL` (по умолчанию `http://127.0.0.1:11434`).
 - `INTENT_PROVIDER=replay` используется для локальных проверок без модели. Укажите `INTENT_REPLAY_FILE` с путём к JSON вида `{"Покажи баланс":{"intent":"balance","recipient":"","amount":"","date_from":"","date_to":""}}`.
-- `INTENT_PROVIDER=groq` запускает отдельную песочницу с `groq-fixtures.sqlite`. Укажите `GROQ_API_KEY` в окружении. `GROQ_MODEL` по умолчанию равен `openai/gpt-oss-20b`. В этом режиме сообщения чата отправляются в API Groq. Используйте вымышленные запросы. Для конкурсных данных выбирайте локальный Ollama.
+- `INTENT_PROVIDER=groq` по умолчанию запускает отдельную песочницу с `groq-fixtures.sqlite`. Укажите `GROQ_API_KEY` в окружении. `GROQ_MODEL` по умолчанию равен `openai/gpt-oss-20b`. В этом режиме сообщения чата отправляются в API Groq. Используйте вымышленные запросы.
 
 ## Настройки безопасности
 
@@ -73,3 +72,24 @@ Swagger открыт по адресу http://127.0.0.1:18600/docs. Для фр�
 ## Тестовое подтверждение по СМС
 
 По клику «Подтвердить» фронт вызывает `POST /v1/sessions/{id}/drafts/{draft_id}/sms`. Сервер выпускает четырёхзначный тестовый код на две минуты для данного черновика и возвращает `demo_code` и `expires_in`. Код показывается в интерфейсе, реальное СМС не отправляется. После ввода отправьте `{"action":"confirm","sms_code":"1234","reviewed_recipient":true}` с фактическим кодом. Без действующего кода проводка невозможна. Сервер допускает до пяти неверных попыток. Отмена использует `{"action":"cancel"}`.
+
+### Распознавание фото на macOS, Windows и Linux
+
+Для JPEG/PNG используется Tesseract 5. Модели rus и eng лежат в tessdata.
+Для нативного запуска установите tesseract и добавьте его в PATH, либо задайте
+TESSERACT_CMD абсолютным путём к исполняемому файлу (на Windows — tesseract.exe).
+HEIC зависит от кодеков конкретной сборки; используйте JPEG/PNG на показе.
+
+Для одинаковой среды на трёх ОС запустите из banking-backend в Docker с Linux-контейнерами:
+
+```sh
+docker build -t vadarod-bank .
+docker run --name vadarod-demo -p 127.0.0.1:18600:8000 -e INTENT_PROVIDER=groq -e GROQ_API_KEY -e GROQ_AUDIO_API_KEY vadarod-bank
+```
+
+Переменные с ключами задаются на хосте. Для повторного запуска используйте
+`docker start vadarod-demo`, чтобы сохранить демо-базу в том же контейнере.
+Фронтенд запускается из корня проекта через npm ci и npm run dev.
+
+Для проверки на синтетическом фото с двумя колонками установите pytest и
+запустите из banking-backend: python -m pytest tests/test_photo_layout.py.

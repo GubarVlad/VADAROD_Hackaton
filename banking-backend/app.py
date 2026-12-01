@@ -670,7 +670,10 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                 params[k]=v
         steps = []
         allowed = allowed_hist
-        named = explicit_amount(text,intent["amount"])
+        if invoice and invoice["requisites"] and invoice["requisites"] in text:
+            named = explicit_amount(text.partition("назначение:")[0], "")
+        else:
+            named = explicit_amount(text,intent["amount"])
         async def make_draft(fields, steps, source=None, warning=None, contact=None, risk: Optional[RiskAssessment]=None, known_accounts: Optional[list[dict]]=None):
             amount = minor(fields[AMOUNT])
             allowed_now, limit, _, allowed_pay_now = current_settings(request,ctx)

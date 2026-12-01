@@ -19,6 +19,7 @@ ROOT = Path(__file__).parent
 class Extraction(BaseModel):
     text: str
     suggested_message: str = ""
+    sources: list[dict] = []
 
 
 class ExtractedRequisites(BaseModel):
@@ -243,39 +244,29 @@ async def recognize(request: Request, session_id: str = ""):
     suffix = {"image/jpeg":".jpg","image/png":".png","image/heic":".heic","image/heif":".heif"}.get(content_type)
     if not suffix:
         raise HTTPException(415, "Выберите JPEG, PNG или HEIC")
-    tesseract = shutil.which("tesseract") or ("/opt/homebrew/bin/tesseract" if Path("/opt/homebrew/bin/tesseract").exists() else None)
-    ocr_bin = ROOT / "ocr_bin"
-    if not tesseract and not ocr_bin.exists() and shutil.which("swift") is None:
-        raise HTTPException(503, "OCR требует Tesseract или Apple Vision")
+    from layout_ocr import recipient_layout
+    binary = os.environ.get("TESSERACT_CMD") or shutil.which("tesseract")
+    if not binary:
+        raise HTTPException(503,"Установите Tesseract 5 на сервер или запустите backend в Docker.")
     data = await upload(request, 8 * 1024 * 1024)
-    text = ""
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / ("requisites" + suffix)
         path.write_bytes(data)
-        cmds: list[list[str]] = []
-        if ocr_bin.exists():
-            cmds.append([str(ocr_bin), str(path)])
-        elif shutil.which("swift") is not None:
-            cmds.append(["swift", str(ROOT / "ocr.swift"), str(path)])
-        if tesseract:
-            tessdir = ROOT / "tessdata"
-            tcmd = [tesseract, str(path), "stdout", "--psm", "6"]
-            if (tessdir / "rus.traineddata").exists():
-                tcmd += ["--tessdata-dir", str(tessdir), "-l", "rus+eng"]
-            else:
-                tcmd += ["-l", "eng"]
-            cmds.append(tcmd)
-        for cmd in cmds:
-            text = await _run_ocr(cmd)
-            if text:
-                break
-    if not text:
-        raise HTTPException(422, "Не удалось прочитать реквизиты. Попробуйте более чёткий снимок.")
-    requisites = await extract_requisites_with_llm(text, request.app.state.intent_provider)
+        tsv = await _run_ocr([binary,str(path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
+                              "-l","rus+eng","--psm","6","-c","tessedit_create_tsv=1"])
+        latin_tsv = await _run_ocr([binary,str(path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
+                                   "-l","eng","--psm","6","-c","tessedit_create_tsv=1"])
+    text,section,sources = recipient_layout(tsv,latin_tsv)
+    requisites = suggest(section)
+    # Only a complete, spatially attributable IBAN may reach the draft.
+    requisites = re.sub(r"(?:, IBAN |Оплати на счёт )BY[A-Z0-9]+", "", requisites)
+    if sources:
+        requisites = ("Оплати на счёт " + sources[0]["value"] if not requisites else
+                      "IBAN " + sources[0]["value"] + ", " + requisites)
     if session_id:
         with db(request) as conn:
             if not conn.execute("SELECT 1 FROM sessions WHERE id=?",(session_id,)).fetchone():
                 raise HTTPException(404,"Сессия не найдена")
             conn.execute("INSERT INTO chat_invoice VALUES(?,?,NULL) ON CONFLICT(session) DO UPDATE SET requisites=excluded.requisites,draft=NULL",
                          (session_id,requisites))
-    return Extraction(text=text[:12000], suggested_message=requisites)
+    return Extraction(text=text[:12000], suggested_message=requisites,sources=sources)

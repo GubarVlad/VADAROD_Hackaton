@@ -354,7 +354,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
       } else if (reply.text.trim()) {
         setInput(reply.suggested_message || reply.text.slice(0, 1450));
         setPhotoOffer(true);
-        setRecognitionHint('Создать черновик перевода по этим реквизитам? Проверьте получателя, сумму и назначение в поле сообщения.');
+        setRecognitionHint(reply.sources?.length ? 'IBAN со снимка: «' + reply.sources[0].line + '» (x=' + reply.sources[0].x + ', y=' + reply.sources[0].y + '). Проверьте реквизиты.' : 'Создать черновик перевода по этим реквизитам? Проверьте получателя, сумму и назначение в поле сообщения.');
       }
     });
   }

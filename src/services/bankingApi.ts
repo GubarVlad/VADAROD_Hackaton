@@ -72,6 +72,7 @@ export interface AuditEvent {
 }
 
 export interface Recognition {
+  sources?: {value: string; line: string; x: number; y: number}[];
   text: string;
   suggested_message: string;
 }
