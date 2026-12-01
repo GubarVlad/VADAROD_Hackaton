@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
-import type { Company, CurrencyRate } from '../types/domain';
+import type { BankInfoPayload, Company, CurrencyRate } from '../types/domain';
+import { db } from '../services/database';
 import { ModalSheet } from '../components/ModalSheet';
 
 interface InfoScreenProps {
@@ -32,6 +33,11 @@ export const InfoScreen: React.FC<InfoScreenProps> = ({
 }) => {
   const [modal, setModal] = useState<string | null>(null);
   const [companyPicker, setCompanyPicker] = useState(false);
+  const [infoData, setInfoData] = useState<BankInfoPayload | null>(null);
+
+  useEffect(() => {
+    db.getInfoData().then(setInfoData).catch(() => null);
+  }, [activeCompany.id]);
 
   const managementRows: InfoRow[] = [
     { id: 'org_profile', label: 'Профиль организации', icon: '/assets/figma/6f77a.svg' },
@@ -171,8 +177,26 @@ export const InfoScreen: React.FC<InfoScreenProps> = ({
         title={
           modal === 'org_profile'
             ? 'Профиль организации'
+            : modal === 'notifications'
+            ? 'Уведомления'
+            : modal === 'security'
+            ? 'Пароли и безопасность'
+            : modal === 'bank_mail'
+            ? 'Переписка с банком'
+            : modal === 'templates'
+            ? 'Шаблоны писем'
             : modal === 'rates'
             ? 'Курсы валют'
+            : modal === 'branches'
+            ? 'Отделения на карте'
+            : modal === 'news'
+            ? 'Новости банка'
+            : modal === 'bank_req'
+            ? 'Реквизиты банка'
+            : modal === 'bank_day'
+            ? 'Банковский день'
+            : modal === 'privacy'
+            ? 'Политика обработки ПД'
             : modal === 'about'
             ? 'О приложении'
             : modal === 'contacts'
@@ -208,11 +232,127 @@ export const InfoScreen: React.FC<InfoScreenProps> = ({
           </div>
         )}
 
+        {modal === 'notifications' && (
+          <div className="space-y-2">
+            {(infoData?.notifications || [
+              { id: 'n1', title: 'СМС-подтверждение платежей', detail: 'Активно для всех исходящих переводов', enabled: true },
+              { id: 'n2', title: 'Предупреждения риск-движка ИИ', detail: 'Уведомлять о новых контрагентах и лимитах', enabled: true },
+            ]).map((n) => (
+              <div key={n.id} className="bg-white rounded-[14px] p-3.5 flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-[14px] font-medium text-[#1a2124]">{n.title}</p>
+                  <p className="text-[12px] text-[#75838a]">{n.detail}</p>
+                </div>
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#e6f7f0] text-[#0d7a4e]">
+                  {n.enabled ? 'Вкл' : 'Выкл'}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {modal === 'security' && (
+          <div className="bg-white rounded-[14px] p-4 space-y-2.5 text-[14px]">
+            <div>
+              <p className="text-[11px] text-[#75838a]">Способ подтверждения</p>
+              <p className="font-medium">{infoData?.security.auth_method || 'Логин + одноразовый СМС-код (OTP)'}</p>
+            </div>
+            <div>
+              <p className="text-[11px] text-[#75838a]">Контроль ИИ-операций</p>
+              <p className="font-medium">{infoData?.security.ai_guardrails || 'Трёхуровневый скоринг (GREEN / YELLOW / RED)'}</p>
+            </div>
+            <div>
+              <p className="text-[11px] text-[#75838a]">Тайм-аут сессии</p>
+              <p className="font-medium">{infoData?.security.session_timeout || '15 минут неактивности'}</p>
+            </div>
+          </div>
+        )}
+
+        {modal === 'bank_mail' && (
+          <div className="space-y-2">
+            {(infoData?.bank_mail || []).map((m) => (
+              <div key={m.id} className="bg-white rounded-[14px] p-3.5 space-y-1">
+                <div className="flex justify-between text-[11px] text-[#75838a]">
+                  <span>{m.date}</span>
+                  <span className="text-[#087481] font-medium">{m.status}</span>
+                </div>
+                <p className="text-[14px] font-medium text-[#1a2124]">{m.subject}</p>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {modal === 'templates' && (
+          <div className="space-y-2">
+            {(infoData?.templates || []).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  onNotify(`Шаблон «${t.title}» открыт`);
+                  setModal(null);
+                }}
+                className="w-full text-left bg-white rounded-[14px] p-3.5 hover:bg-[#f6fbfb] cursor-pointer"
+              >
+                <p className="text-[14px] font-medium text-[#1a2124]">{t.title}</p>
+                <p className="text-[12px] text-[#75838a]">{t.desc}</p>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {modal === 'branches' && (
+          <div className="space-y-2">
+            {(infoData?.branches || []).map((b, i) => (
+              <div key={i} className="bg-white rounded-[14px] p-3.5 space-y-0.5">
+                <p className="text-[14px] font-semibold text-[#1a2124]">{b.name}</p>
+                <p className="text-[12px] text-[#546269]">{b.address}</p>
+                <p className="text-[11px] text-[#087481]">Режим работы: {b.hours}</p>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {modal === 'news' && (
+          <div className="space-y-2">
+            {(infoData?.news || []).map((n, i) => (
+              <div key={i} className="bg-white rounded-[14px] p-3.5 space-y-1">
+                <p className="text-[11px] text-[#75838a]">{n.date}</p>
+                <p className="text-[14px] font-semibold text-[#1a2124]">{n.title}</p>
+                <p className="text-[12px] text-[#546269]">{n.summary}</p>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {modal === 'bank_req' && (
+          <div className="bg-white rounded-[14px] p-4 space-y-2 text-[14px]">
+            <p className="font-semibold">{infoData?.bank_req.name || 'ОАО «Сбер Банк»'}</p>
+            <p className="text-[#75838a]">БИК: {infoData?.bank_req.bic || 'BPSBBY2X'}</p>
+            <p className="text-[#75838a]">УНП: {infoData?.bank_req.unp || '100219673'}</p>
+            <p className="text-[#75838a] break-all">Корр. счёт: {infoData?.bank_req.corr_account || 'BY00NBRB32000000000000000000'}</p>
+          </div>
+        )}
+
+        {modal === 'bank_day' && (
+          <div className="bg-white rounded-[14px] p-4 space-y-2 text-[14px]">
+            <p>Операционная дата: <span className="font-semibold">{infoData?.bank_day.current_date || '01.12.2026'}</span></p>
+            <p className="text-[#546269]">РКО: {infoData?.bank_day.rko_hours || '09:00 – 17:30 (Минск)'}</p>
+            <p className="text-[#0d7a4e] font-medium">Мгновенные платежи: {infoData?.bank_day.instant_payments || 'Круглосуточно 24/7'}</p>
+          </div>
+        )}
+
+        {modal === 'privacy' && (
+          <div className="bg-white rounded-[14px] p-4 text-[13px] leading-relaxed text-[#3a464c]">
+            {infoData?.privacy || 'Персональные данные и банковская тайна обрабатываются в соответствии с законодательством РБ.'}
+          </div>
+        )}
+
         {modal === 'about' && (
           <div className="bg-white rounded-[14px] p-4 space-y-3 text-[14px]">
             <p className="font-semibold">СБЕР Бизнес PWA • v1.0.0</p>
             <p className="text-[#75838a] text-[13px]">
-              Готовая архитектура для подключения БД (DatabaseAdapter). Сейчас данные хранятся локально в браузере.
+              Подключено к серверной БД SQLite{infoData?.db_stats ? ` (клиент #${infoData.db_stats.client_id}, счетов: ${infoData.db_stats.accounts_count}, документов: ${infoData.db_stats.documents_count})` : ''}.
             </p>
             <button
               type="button"
@@ -233,13 +373,6 @@ export const InfoScreen: React.FC<InfoScreenProps> = ({
             <p>Телефон: <span className="font-semibold">+375 (17) 359-90-00</span></p>
           </div>
         )}
-
-        {modal &&
-          !['org_profile', 'rates', 'about', 'contacts'].includes(modal) && (
-            <div className="bg-white rounded-[14px] p-4 text-[14px] text-[#4a565c]">
-              Раздел подключён и готов к синхронизации с серверной БД.
-            </div>
-          )}
       </ModalSheet>
     </div>
   );

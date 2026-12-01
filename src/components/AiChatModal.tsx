@@ -2,15 +2,17 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Camera,
   FileAudio,
-  MessageSquareCode,
+  History,
   Mic,
   Paperclip,
+  Plus,
   Send,
   Settings2,
   Sparkles,
   Square,
   X,
 } from 'lucide-react';
+import { SmsSignModal } from './SmsSignModal';
 import {
   banking,
   voiceEnabled,
@@ -18,6 +20,7 @@ import {
   type ChatReply,
   type Client,
   type Session,
+  type SessionSummary,
 } from '../services/bankingApi';
 import { ChatPaymentCard } from './ChatPaymentCard';
 
@@ -65,8 +68,13 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [showSetup, setShowSetup] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [pastSessions, setPastSessions] = useState<SessionSummary[]>([]);
   const [showMedia, setShowMedia] = useState(false);
   const [allowHistory, setAllowHistory] = useState(true);
+  const [allowBalance, setAllowBalance] = useState(true);
+  const [allowPayments, setAllowPayments] = useState(true);
+  const [onboardingDone, setOnboardingDone] = useState(true);
   const [limit, setLimit] = useState('2000.00');
   const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({});
   const [recognized, setRecognized] = useState('');
@@ -141,9 +149,11 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
       stopCamera();
       setSms(undefined);
       setShowMedia(false);
+      setShowHistory(false);
+      setSession(undefined);
       return;
     }
-    if (clients.length) return;
+    if (session) return;
 
     let active = true;
     banking
@@ -158,28 +168,25 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
         }
         const firstAcc = firstClient.accounts[0];
         try {
-          const key = `bank-chat:${firstClient.client_id}:${firstAcc}`;
-          const id = sessionStorage.getItem(key);
-          const thread = id ? await banking.history(id).catch(() => undefined) : undefined;
-          const next = thread?.session ?? await banking.session(firstClient.client_id, firstAcc);
-          sessionStorage.setItem(key, next.session_id);
+          const next = await banking.session(firstClient.client_id, firstAcc);
           const saved = await banking.settings(next.session_id);
           if (!active) return;
-          if (thread) {
-            const restored: Message[] = [greeting];
-            for (const turn of thread.turns) {
-              restored.push({ id: nextId.current++, role: 'user', text: turn.question },
-                            { id: nextId.current++, role: 'assistant', text: turn.answer });
-            }
-            setMessages(restored);
-          }
+          setMessages([greeting]);
+          setOutcomes({});
+          setPhotoOffer(false);
+          setRecognized('');
+          setRecognitionHint('');
+          setAudit(undefined);
           setSession(next);
           setAllowHistory(saved.allow_history);
+          setAllowBalance(saved.allow_balance ?? true);
+          setAllowPayments(saved.allow_payments ?? true);
           setLimit((saved.limit_minor / 100).toFixed(2));
+          const onboarded = localStorage.getItem(`ai-access-configured:${firstClient.client_id}:${firstAcc}`) === '1';
+          setOnboardingDone(onboarded);
         } catch (err) {
           if (active) {
             setError(err instanceof Error ? err.message : 'Не удалось подключить сессию.');
-            setShowSetup(true);
           }
         } finally {
           if (active) {
@@ -196,7 +203,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     return () => {
       active = false;
     };
-  }, [open, clients.length]);
+  }, [open, session]);
 
   useEffect(() => {
     if (open) bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -223,10 +230,12 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     if (client === undefined || !account) return;
     void run(async () => {
       const next = await banking.session(client, account);
-      sessionStorage.setItem(`bank-chat:${client}:${account}`, next.session_id);
+      localStorage.setItem(`bank-chat:${client}:${account}`, next.session_id);
       const saved = await banking.settings(next.session_id);
       setSession(next);
       setAllowHistory(saved.allow_history);
+      setAllowBalance(saved.allow_balance ?? true);
+      setAllowPayments(saved.allow_payments ?? true);
       setLimit((saved.limit_minor / 100).toFixed(2));
       setMessages([greeting]);
       setOutcomes({});
@@ -290,7 +299,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     });
   }
 
-  function saveSettings(event: FormEvent) {
+  function saveSettings(event: FormEvent, fromOnboarding = false) {
     event.preventDefault();
     if (!session) return;
     const amount = limit.trim().replace(',', '.');
@@ -301,16 +310,31 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     void run(async () => {
       const saved = await banking.saveSettings(session.session_id, {
         allow_history: allowHistory,
+        allow_balance: allowBalance,
+        allow_payments: allowPayments,
         limit_minor: Math.round(Number(amount) * 100),
       });
       setLimit((saved.limit_minor / 100).toFixed(2));
+      localStorage.setItem(`ai-access-configured:${session.client_id}:${session.account_number}`, '1');
+      setOnboardingDone(true);
+      if (fromOnboarding) {
+        setShowSetup(false);
+      }
       append(
         'assistant',
-        `История ${saved.allow_history ? 'разрешена' : 'отключена'}. Лимит ${(
+        `Права ИИ обновлены: баланс ${saved.allow_balance ? 'разрешён' : 'запрещён'}, история ${
+          saved.allow_history ? 'разрешена' : 'запрещена'
+        }, платежи ${saved.allow_payments ? 'разрешены' : 'запрещены'}. Лимит ${(
           saved.limit_minor / 100
         ).toFixed(2)} BYN.`
       );
     });
+  }
+
+  function skipOnboarding() {
+    if (!session) return;
+    localStorage.setItem(`ai-access-configured:${session.client_id}:${session.account_number}`, '1');
+    setOnboardingDone(true);
   }
 
   function extract(kind: 'photo' | 'voice', file: Blob) {
@@ -495,10 +519,28 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
           </div>
           <button
             type="button"
+            aria-label="История чатов"
+            aria-expanded={showHistory}
+            onClick={() => {
+              const nextOpen = !showHistory;
+              setShowHistory(nextOpen);
+              setShowSetup(false);
+              if (nextOpen) {
+                thread.current?.scrollTo({ top: 0 });
+                void banking.sessions(client).then(setPastSessions).catch(() => {});
+              }
+            }}
+            className="relative grid size-9 place-items-center rounded-full bg-white/15 hover:bg-white/25 transition cursor-pointer"
+          >
+            <History size={18} />
+          </button>
+          <button
+            type="button"
             aria-label="Счёт и безопасность"
             aria-expanded={showSetup}
             onClick={() => {
               setShowSetup(!showSetup);
+              setShowHistory(false);
               if (!showSetup) thread.current?.scrollTo({ top: 0 });
             }}
             className="relative grid size-9 place-items-center rounded-full bg-white/15 hover:bg-white/25 transition cursor-pointer"
@@ -517,61 +559,172 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
 
         {/* Thread */}
         <div ref={thread} className="flex-1 overflow-y-auto px-3.5 py-3 no-scrollbar">
+          {showHistory && (
+            <section
+              aria-label="История чатов"
+              className="mb-3 space-y-2 rounded-[16px] border border-[#d6e7ea] bg-white p-3.5 shadow-xs animate-fade-in"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[13px] font-semibold text-[#1a2124]">
+                  История чатов
+                </h3>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setShowHistory(false);
+                    connect();
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#087481] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#06636e] cursor-pointer"
+                >
+                  <Plus size={13} />
+                  Новый чат
+                </button>
+              </div>
+              {pastSessions.length === 0 ? (
+                <p className="text-[12px] text-[#75838a]">
+                  Сохранённых прошлых чатов пока нет.
+                </p>
+              ) : (
+                <ul className="max-h-52 space-y-1.5 overflow-y-auto">
+                  {pastSessions.map((item) => (
+                    <li key={item.session_id}>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          void run(async () => {
+                            const threadData = await banking.history(item.session_id);
+                            const saved = await banking.settings(item.session_id);
+                            const restored: Message[] = [greeting];
+                            for (const turn of threadData.turns) {
+                              restored.push(
+                                { id: nextId.current++, role: 'user', text: turn.question },
+                                { id: nextId.current++, role: 'assistant', text: turn.answer }
+                              );
+                            }
+                            setSession(threadData.session);
+                            setAllowHistory(saved.allow_history);
+                            setAllowBalance(saved.allow_balance ?? true);
+                            setAllowPayments(saved.allow_payments ?? true);
+                            setLimit((saved.limit_minor / 100).toFixed(2));
+                            setMessages(restored);
+                            setOutcomes({});
+                            setShowHistory(false);
+                          });
+                        }}
+                        className={`w-full rounded-[10px] border px-2.5 py-2 text-left transition cursor-pointer ${
+                          session?.session_id === item.session_id
+                            ? 'border-[#087481] bg-[#eef6f7]'
+                            : 'border-[#e5f0f2] bg-[#fafcfd] hover:bg-[#eef6f7]'
+                        }`}
+                      >
+                        <p className="truncate text-[13px] font-medium text-[#1a2124]">
+                          {item.title}
+                        </p>
+                        <p className="text-[11px] text-[#75838a]">
+                          Сообщений: {item.turns_count} · Счёт •• {item.account_number.slice(-4)}
+                        </p>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+          {session && !onboardingDone && !showSetup && (
+            <section
+              aria-label="Начальная настройка доступа ИИ"
+              className="mb-3 space-y-3 rounded-[16px] border border-[#087481]/30 bg-white p-4 shadow-sm animate-fade-in"
+            >
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#1a2124]">
+                  Начальная настройка доступа ИИ
+                </h3>
+                <p className="mt-0.5 text-[12px] text-[#546269]">
+                  Выберите, к каким данным и операциям банка будет иметь доступ ИИ-ассистент. Вы сможете изменить это в любой момент.
+                </p>
+              </div>
+              <form onSubmit={(e) => saveSettings(e, true)} className="space-y-2.5">
+                <label className="flex items-center justify-between gap-2 text-[13px] text-[#1a2124] cursor-pointer">
+                  <span>Просмотр баланса счёта</span>
+                  <input
+                    type="checkbox"
+                    checked={allowBalance}
+                    onChange={(e) => setAllowBalance(e.target.checked)}
+                    className="accent-[#087481] size-4"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2 text-[13px] text-[#1a2124] cursor-pointer">
+                  <span>Чтение истории платежей и выписки</span>
+                  <input
+                    type="checkbox"
+                    checked={allowHistory}
+                    onChange={(e) => setAllowHistory(e.target.checked)}
+                    className="accent-[#087481] size-4"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2 text-[13px] text-[#1a2124] cursor-pointer">
+                  <span>Подготовка черновиков платежей</span>
+                  <input
+                    type="checkbox"
+                    checked={allowPayments}
+                    onChange={(e) => setAllowPayments(e.target.checked)}
+                    className="accent-[#087481] size-4"
+                  />
+                </label>
+                <label className="block text-[12px] font-medium text-[#546269] pt-1">
+                  Лимит суммы одного платежа, BYN
+                  <input
+                    className={`${controlClass} mt-1`}
+                    inputMode="decimal"
+                    value={limit}
+                    onChange={(e) => setLimit(e.target.value)}
+                  />
+                </label>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="flex-1 min-h-[38px] rounded-[10px] bg-[#087481] hover:bg-[#06636e] px-3 text-[13px] font-semibold text-white disabled:opacity-50 cursor-pointer"
+                  >
+                    Сохранить и начать
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={skipOnboarding}
+                    className={chipClass}
+                  >
+                    По умолчанию
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+
           {showSetup && (
             <section
-              aria-label="Настройки тестового счёта"
+              aria-label="Настройки доступа ИИ и счёта"
               className="mb-3 space-y-2.5 rounded-[16px] border border-[#d6e7ea] bg-white p-3.5 shadow-xs animate-fade-in"
             >
-              <label className="block text-[12px] font-medium text-[#546269]">
-                Клиент (SQLite БД)
-                <select
-                  className={`${controlClass} mt-1`}
-                  disabled={busy}
-                  value={client ?? ''}
-                  onChange={(event) => {
-                    const selected = clients.find(
-                      (item) => item.client_id === Number(event.target.value)
-                    );
-                    setClient(selected?.client_id);
-                    setAccount(selected?.accounts[0] ?? '');
-                  }}
-                >
-                  {clients.map((item) => (
-                    <option key={item.client_id} value={item.client_id}>
-                      {item.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block text-[12px] font-medium text-[#546269]">
-                Счёт
-                <select
-                  className={`${controlClass} mt-1`}
-                  disabled={busy}
-                  value={account}
-                  onChange={(e) => setAccount(e.target.value)}
-                >
-                  {clients
-                    .find((item) => item.client_id === client)
-                    ?.accounts.map((number) => (
-                      <option key={number}>{number}</option>
-                    ))}
-                </select>
-              </label>
-              <button
-                type="button"
-                className={chipClass}
-                disabled={busy || recording || !account}
-                onClick={connect}
-              >
-                {session ? 'Переключить счёт' : 'Начать чат'}
-              </button>
-
               {session && (
                 <form
-                  onSubmit={saveSettings}
-                  className="space-y-2 border-t border-[#e5f0f2] pt-2.5"
+                  onSubmit={(e) => saveSettings(e, false)}
+                  className="space-y-2"
                 >
+                  <p className="text-[12px] font-semibold text-[#1a2124]">
+                    Права доступа ИИ
+                  </p>
+                  <label className="flex items-center gap-2 text-[13px] text-[#1a2124] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={allowBalance}
+                      onChange={(e) => setAllowBalance(e.target.checked)}
+                      className="accent-[#087481]"
+                    />
+                    Доступ к балансу счёта
+                  </label>
                   <label className="flex items-center gap-2 text-[13px] text-[#1a2124] cursor-pointer">
                     <input
                       type="checkbox"
@@ -580,6 +733,15 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                       className="accent-[#087481]"
                     />
                     Разрешить чтение истории
+                  </label>
+                  <label className="flex items-center gap-2 text-[13px] text-[#1a2124] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={allowPayments}
+                      onChange={(e) => setAllowPayments(e.target.checked)}
+                      className="accent-[#087481]"
+                    />
+                    Разрешить подготовку платежей
                   </label>
                   <label className="block text-[12px] font-medium text-[#546269]">
                     Лимит платежа, BYN
@@ -619,6 +781,58 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                   </div>
                 </form>
               )}
+
+              <details className="border-t border-[#e5f0f2] pt-2 text-[12px] text-[#546269]">
+                <summary className="cursor-pointer font-medium">
+                  Сменить счёт или демо-профиль
+                </summary>
+                <div className="mt-2 space-y-2">
+                  <label className="block text-[12px] font-medium text-[#546269]">
+                    Клиент (SQLite БД)
+                    <select
+                      className={`${controlClass} mt-1`}
+                      disabled={busy}
+                      value={client ?? ''}
+                      onChange={(event) => {
+                        const selected = clients.find(
+                          (item) => item.client_id === Number(event.target.value)
+                        );
+                        setClient(selected?.client_id);
+                        setAccount(selected?.accounts[0] ?? '');
+                      }}
+                    >
+                      {clients.map((item) => (
+                        <option key={item.client_id} value={item.client_id}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block text-[12px] font-medium text-[#546269]">
+                    Счёт
+                    <select
+                      className={`${controlClass} mt-1`}
+                      disabled={busy}
+                      value={account}
+                      onChange={(e) => setAccount(e.target.value)}
+                    >
+                      {clients
+                        .find((item) => item.client_id === client)
+                        ?.accounts.map((number) => (
+                          <option key={number}>{number}</option>
+                        ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    className={chipClass}
+                    disabled={busy || recording || !account}
+                    onClick={connect}
+                  >
+                    {session ? 'Переключить счёт' : 'Начать чат'}
+                  </button>
+                </div>
+              </details>
 
               {audit && (
                 <ol
@@ -687,21 +901,47 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                   } animate-fade-in`}
                 >
                   <div
-                    className={`max-w-[92%] whitespace-pre-wrap break-words rounded-[16px] px-3.5 py-2.5 text-[16px] leading-[23px] ${
+                    className={`max-w-[90%] whitespace-pre-wrap break-words rounded-[18px] px-4 py-3 text-[15px] leading-[22px] ${
                       isUser
-                        ? 'rounded-tr-[4px] bg-[#087481] text-white shadow-sm'
-                        : 'rounded-tl-[4px] bg-white text-[#1a2124] shadow-[0_2px_8px_rgba(11,92,102,0.08)]'
+                        ? 'rounded-tr-[4px] bg-gradient-to-br from-[#087481] to-[#0a8695] text-white shadow-[0_3px_12px_rgba(8,116,129,0.22)]'
+                        : 'rounded-tl-[4px] bg-white text-[#1a2124] border border-[#e3eff1] shadow-[0_2px_10px_rgba(11,92,102,0.06)]'
                     }`}
                   >
+                    {reply?.risk_assessment && (
+                      <div className="mb-2 flex items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tracking-tight ${
+                            reply.risk_assessment.level === 'GREEN'
+                              ? 'bg-[#e6f7f0] text-[#0d7a4e] border border-[#b7ebd5]'
+                              : reply.risk_assessment.level === 'YELLOW'
+                              ? 'bg-[#fff4d7] text-[#8a5700] border border-[#fde09a]'
+                              : 'bg-[#fde8e8] text-[#9b1c1c] border border-[#f8c4c4]'
+                          }`}
+                        >
+                          {reply.risk_assessment.level === 'GREEN'
+                            ? '● Низкий риск (GREEN)'
+                            : reply.risk_assessment.level === 'YELLOW'
+                            ? '▲ Требует проверки (YELLOW)'
+                            : '■ Блокировка (RED)'}
+                        </span>
+                      </div>
+                    )}
                     {message.text}
                     {reply?.assumptions.length ? (
-                      <p className="mt-1.5 text-[12px] text-[#546269] bg-[#f4f8f9] rounded-[8px] px-2 py-1">
+                      <p className="mt-2 text-[12px] leading-snug text-[#4e5d64] bg-[#f4f8f9] border border-[#e2eef0] rounded-[10px] px-2.5 py-1.5">
                         {reply.assumptions.join(' ')}
                       </p>
                     ) : null}
                     {reply?.steps.length ? (
-                      <ul aria-label="Шаги агента" className="mt-3 flex flex-wrap gap-2">
-                        {reply.steps.map((step, i) => <li key={i} className="rounded-xl bg-[#e8f4f3] px-3 py-2 text-[14px] leading-5 text-[#075a65]">{step}</li>)}
+                      <ul aria-label="Шаги агента" className="mt-2.5 flex flex-wrap gap-1.5">
+                        {reply.steps.map((step, i) => (
+                          <li
+                            key={i}
+                            className="rounded-lg bg-[#eef6f7] border border-[#d6e7ea] px-2.5 py-1 text-[12px] leading-4 text-[#075a65]"
+                          >
+                            {step}
+                          </li>
+                        ))}
                       </ul>
                     ) : null}
                   </div>
@@ -979,76 +1219,42 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
           </div>
         )}
 
-        {/* Virtual SMS Confirmation Modal (backed by FastAPI /sms & /decision) */}
-        {sms && (
-          <div className="absolute inset-0 z-20 flex items-end justify-center bg-black/50 backdrop-blur-[2px]">
-            {/* Virtual SMS Push Notification */}
-            <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[80] w-[calc(100%-24px)] max-w-[396px] bg-[#1f272a]/95 backdrop-blur-md text-white rounded-[18px] p-3.5 shadow-2xl border border-white/15 animate-fade-in">
-              <div className="flex items-start justify-between gap-2.5">
-                <div className="flex items-start gap-2.5">
-                  <div className="w-9 h-9 rounded-[10px] bg-[#087481] flex items-center justify-center shrink-0 mt-0.5">
-                    <MessageSquareCode className="w-5 h-5 text-white" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-[12px] font-semibold">SBER BIZ</span>
-                      <span className="text-[10px] text-white/60">
-                        Виртуальное СМС • сейчас
-                      </span>
-                    </div>
-                    <p className="text-[13px] text-white/95 mt-0.5">
-                      Код подтверждения:{' '}
-                      <strong className="text-[#2cc6d4] tracking-wider">
-                        {sms.code}
-                      </strong>
-                    </p>
-                  </div>
-                </div>
-
-              </div>
-            </div>
-
-            <form
-              role="dialog"
-              aria-modal="true"
-              aria-label="Подтверждение по СМС"
-              className="w-full space-y-3 rounded-t-[24px] bg-white p-5 pb-[max(24px,env(safe-area-inset-bottom))] text-[#1a2124] animate-sheet-up"
-              onSubmit={(event) => {
-                event.preventDefault();
-                decide(sms.draftId, 'confirm', sms.reviewed, sms.code);
-              }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-[17px] font-semibold">Подтверждение по СМС</h3>
-                <button
-                  type="button"
-                  aria-label="Закрыть подтверждение"
-                  disabled={busy}
-                  onClick={() => {
-                    setSms(undefined);
-                    setError('');
-                  }}
-                  className={iconBtnClass}
-                >
-                  <X size={18} />
-                </button>
-              </div>
-              <p className="text-base text-[#546269]">Демо-код получен. Подтвердите перевод одним нажатием.</p>
-              {error && (
-                <p role="alert" className="text-[13px] text-[#873a25]">
-                  {error}
-                </p>
-              )}
-              <button
-                type="submit"
-                disabled={busy}
-                className="min-h-[46px] w-full rounded-[12px] bg-[#087481] px-3 text-[15px] font-semibold text-white disabled:opacity-50 active:scale-[0.99] transition cursor-pointer"
-              >
-                Подтвердить перевод
-              </button>
-            </form>
-          </div>
-        )}
+        {/* Virtual SMS Confirmation Modal (same SmsSignModal as Create Payment) */}
+        <SmsSignModal
+          open={!!sms}
+          title="Подтверждение по СМС"
+          description="Введите одноразовый СМС-код из уведомления для подписания и отправки платежа."
+          serverCode={sms?.code}
+          onResendRequest={async () => {
+            if (!session || !sms) return '';
+            const challenge = await banking.sms(session.session_id, sms.draftId);
+            setSms({ ...sms, code: challenge.demo_code });
+            return challenge.demo_code;
+          }}
+          onClose={() => {
+            setSms(undefined);
+            setError('');
+          }}
+          onConfirm={async (enteredCode) => {
+            if (!session || !sms) return;
+            const reply = await banking.decide(
+              session.session_id,
+              sms.draftId,
+              'confirm',
+              sms.reviewed,
+              enteredCode || sms.code
+            );
+            setSms(undefined);
+            append('assistant', reply.message, reply);
+            const status = reply.status;
+            if (status === 'executed' || status === 'accepted' || status === 'cancelled') {
+              setOutcomes((current) => ({ ...current, [sms.draftId]: status }));
+              if (status !== 'cancelled') {
+                onDataChanged?.();
+              }
+            }
+          }}
+        />
       </div>
     </div>
   );

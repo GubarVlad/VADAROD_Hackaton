@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from bank import db
-from intent_provider import GroqIntentProvider
+from intent_provider import GROQ_URL, GroqIntentProvider
 
 router = APIRouter(prefix="/v1/media", tags=["Вложения"])
 ROOT = Path(__file__).parent
@@ -19,6 +19,15 @@ ROOT = Path(__file__).parent
 class Extraction(BaseModel):
     text: str
     suggested_message: str = ""
+
+
+class ExtractedRequisites(BaseModel):
+    recipient: str = ""
+    unp: str = ""
+    iban: str = ""
+    bic: str = ""
+    amount: str = ""
+    purpose: str = ""
 
 
 async def upload(request, limit):
@@ -94,15 +103,42 @@ async def transcribe(request: Request):
     return Extraction(text=text, suggested_message=text[:1500])
 
 
+def _extract_iban(text: str) -> str:
+    # Match BY + 2 digits + 10..28 alphanumeric chars allowing spaces/hyphens between groups
+    m = re.search(r"\b(BY\s*\d{2}(?:[ \t\-]*[A-Z0-9]){10,28})\b", text, re.I)
+    if not m:
+        return ""
+    cleaned = re.sub(r"[\s\-]+", "", m.group(1)).upper()
+    return cleaned[:28] if len(cleaned) >= 14 else ""
+
+
+def _format_suggested(recipient: str, unp: str, iban: str, bic: str, amount: str, purpose: str) -> str:
+    parts = []
+    if recipient:
+        parts.append(f"Оплати {recipient.strip()}")
+    if unp:
+        parts.append(("УНП " if parts else "Оплати получателю УНП ") + unp.strip())
+    if iban:
+        parts.append(("IBAN " if parts else "Оплати на счёт ") + iban.strip().upper())
+    if bic:
+        parts.append("БИК " + bic.strip().upper())
+    if amount:
+        clean_amt = amount.replace(" ", "").replace("\u00a0", "").replace(",", ".")
+        parts.append(f"{clean_amt} BYN" if parts else f"Оплати {clean_amt} BYN")
+    if purpose:
+        parts.append("назначение: " + purpose.strip())
+    return ", ".join(parts)[:1500] if parts else ""
+
+
 def suggest(text):
-    # When both parties are printed, use only the recipient section for identifiers.
-    section = re.split(r"(?im)^\s*(?:получатель|бенефициар)\s*[:–-]\s*",text,maxsplit=1)[-1]
-    section = re.split(r"(?im)^\s*(?:плательщик|отправитель)\s*[:–-]",section,maxsplit=1)[0]
+    # When both parties are printed, prefer the recipient section first, then fall back to full text.
+    section = re.split(r"(?im)^\s*(?:получатель|бенефициар)\s*[:–-]\s*", text, maxsplit=1)[-1]
+    section = re.split(r"(?im)^\s*(?:плательщик|отправитель)\s*[:–-]", section, maxsplit=1)[0]
     flat = " ".join(text.split())
-    unp = re.search(r"\bУНП\s*[:№]?\s*(\d{9})\b",section,re.I)
-    iban = re.search(r"\b(BY\d{2}(?:[ \t]*[A-Z0-9]){24})\b",section,re.I)
-    bic = re.search(r"\b(?:БИК|BIC|SWIFT)\s*[:№]?\s*([A-Z]{4}BY[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b",section,re.I)
-    org = re.search(r"""\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО)[ \t]+(?:«[^»\n]+»|"[^"\n]+"|[^,;:\n]+?))(?=\s*(?:[,;\n]|$|УНП\b|IBAN\b|БИК\b))""",section,re.I)
+    unp = re.search(r"\b(?:УНП|УНН|ИНН)\s*[:№]?\s*(\d{9})\b", section, re.I) or re.search(r"\b(?:УНП|УНН|ИНН)\s*[:№]?\s*(\d{9})\b", text, re.I)
+    iban = _extract_iban(section) or _extract_iban(text)
+    bic = re.search(r"\b(?:БИК|BIC|SWIFT)\s*[:№]?\s*([A-Z]{4}BY[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b", section, re.I) or re.search(r"\b(?:БИК|BIC|SWIFT)\s*[:№]?\s*([A-Z]{4}BY[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b", text, re.I)
+    org = re.search(r"""\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО)[ \t]+(?:«[^»\n]+»|"[^"\n]+"|[^,;:\n]+?))(?=\s*(?:[,;\n]|$|УНП\b|IBAN\b|БИК\b))""", section, re.I) or re.search(r"""\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО)[ \t]+(?:«[^»\n]+»|"[^"\n]+"|[^,;:\n]+?))(?=\s*(?:[,;\n]|$|УНП\b|IBAN\b|БИК\b))""", text, re.I)
     amount = (
         re.search(r"\b(?:итого(?: к оплате)?|сумма(?: к оплате)?|к оплате)\s*[:=]?\s*(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?)", flat, re.I)
         or re.search(r"\b(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*(?:BYN\b|бел\.?\s*руб\.?|руб\.?)", flat, re.I)
@@ -119,27 +155,85 @@ def suggest(text):
             if len(purpose_lines) >= 3:
                 break
 
-    parts = []
-    if org:
-        parts.append(f"Оплати {org[1].strip()}")
-    if unp:
-        parts.append(("УНП " if parts else "Оплати получателю УНП ") + unp[1])
-    if iban:
-        parts.append(("IBAN " if parts else "Оплати на счёт ") + "".join(iban[1].split()).upper())
-    if bic:
-        parts.append("БИК " + bic[1].upper())
+    return _format_suggested(
+        org[1].strip() if org else "",
+        unp[1] if unp else "",
+        iban,
+        bic[1] if bic else "",
+        amount[1] if amount else "",
+        " ".join(purpose_lines).strip(),
+    )
 
-    if amount:
-        clean_amt = amount[1].replace(" ", "").replace("\u00a0", "").replace(",", ".")
-        if parts:
-            parts.append(f"{clean_amt} BYN")
-        else:
-            parts.append(f"Оплати {clean_amt} BYN")
 
-    if any(purpose_lines):
-        parts.append("назначение: " + " ".join(purpose_lines).strip())
+async def extract_requisites_with_llm(text: str, provider) -> str:
+    if not isinstance(provider, GroqIntentProvider):
+        return suggest(text)
+    prompt = (
+        "Извлеки банковские реквизиты ПОЛУЧАТЕЛЯ из OCR-текста документа/счёта на оплату. "
+        "Верни JSON с полями: recipient, unp (9 цифр), iban (начинается с BY, без пробелов), "
+        "bic, amount (число с точкой, например 150.00), purpose (назначение платежа). "
+        "Если поле не найдено — пустая строка. Исправь очевидные OCR-пробелы внутри IBAN."
+    )
+    payload = {
+        "model": provider.external_model,
+        "messages": [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": text[:6000]},
+        ],
+        "temperature": 0,
+        "max_completion_tokens": 400,
+        "response_format": {"type": "json_object"},
+    }
+    if provider.external_model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+        payload["reasoning_effort"] = "low"
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "extracted_requisites",
+                "strict": True,
+                "schema": ExtractedRequisites.model_json_schema(),
+            },
+        }
+    try:
+        async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
+            res = await client.post(
+                GROQ_URL,
+                headers={"Authorization": "Bearer " + provider.external_api_key},
+                json=payload,
+            )
+            res.raise_for_status()
+            parsed = ExtractedRequisites.model_validate_json(
+                res.json()["choices"][0]["message"]["content"]
+            )
+            iban_clean = re.sub(r"[\s\-]+", "", parsed.iban).upper()
+            formatted = _format_suggested(
+                parsed.recipient,
+                parsed.unp,
+                iban_clean,
+                parsed.bic,
+                parsed.amount,
+                parsed.purpose,
+            )
+            if formatted:
+                return formatted
+    except (httpx.HTTPError, ValueError, KeyError):
+        pass
+    return suggest(text)
 
-    return ", ".join(parts)[:1500] if parts else ""
+
+async def _run_ocr(cmd: list[str]) -> str:
+    process = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), 25)
+    except asyncio.TimeoutError as error:
+        process.kill()
+        await process.wait()
+        raise HTTPException(504, "Распознавание фото заняло слишком много времени") from error
+    if process.returncode:
+        return ""
+    return stdout.decode(errors="replace").strip()
 
 
 @router.post("/recognize-requisites", response_model=Extraction,
@@ -154,32 +248,30 @@ async def recognize(request: Request, session_id: str = ""):
     if not tesseract and not ocr_bin.exists() and shutil.which("swift") is None:
         raise HTTPException(503, "OCR требует Tesseract или Apple Vision")
     data = await upload(request, 8 * 1024 * 1024)
+    text = ""
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / ("requisites" + suffix)
         path.write_bytes(data)
+        cmds: list[list[str]] = []
+        if ocr_bin.exists():
+            cmds.append([str(ocr_bin), str(path)])
+        elif shutil.which("swift") is not None:
+            cmds.append(["swift", str(ROOT / "ocr.swift"), str(path)])
         if tesseract:
             tessdir = ROOT / "tessdata"
-            cmd = [tesseract, str(path), "stdout", "--psm", "6"]
+            tcmd = [tesseract, str(path), "stdout", "--psm", "6"]
             if (tessdir / "rus.traineddata").exists():
-                cmd += ["--tessdata-dir", str(tessdir), "-l", "rus+eng"]
+                tcmd += ["--tessdata-dir", str(tessdir), "-l", "rus+eng"]
             else:
-                cmd += ["-l", "eng"]
-        elif ocr_bin.exists():
-            cmd = [str(ocr_bin), str(path)]
-        else:
-            cmd = ["swift", str(ROOT / "ocr.swift"), str(path)]
-        process = await asyncio.create_subprocess_exec(*cmd,
-                                                       stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
-        try:
-            stdout, _ = await asyncio.wait_for(process.communicate(), 25)
-        except asyncio.TimeoutError as error:
-            process.kill()
-            await process.wait()
-            raise HTTPException(504, "Распознавание фото заняло слишком много времени") from error
-    text = stdout.decode(errors="replace").strip()
-    if process.returncode or not text:
+                tcmd += ["-l", "eng"]
+            cmds.append(tcmd)
+        for cmd in cmds:
+            text = await _run_ocr(cmd)
+            if text:
+                break
+    if not text:
         raise HTTPException(422, "Не удалось прочитать реквизиты. Попробуйте более чёткий снимок.")
-    requisites = suggest(text)
+    requisites = await extract_requisites_with_llm(text, request.app.state.intent_provider)
     if session_id:
         with db(request) as conn:
             if not conn.execute("SELECT 1 FROM sessions WHERE id=?",(session_id,)).fetchone():

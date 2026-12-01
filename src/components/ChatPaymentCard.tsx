@@ -55,9 +55,29 @@ export function ChatPaymentCard({ draft, busy, outcome, onSave, onDecision }: Pr
         <div>
           <dt className="text-[11px] text-[#75838a]">Счёт получателя</dt>
           <dd>{outcome ? draft.recipient_account : (
-            <input aria-label="Счёт получателя" className={fieldStyle} value={account}
-              placeholder="Введите счёт" disabled={busy || saving} maxLength={64}
-              onChange={e => { setChanges({ ...changes, account: e.target.value }); setError(''); } } />
+            <div className="space-y-1">
+              {draft.known_accounts && draft.known_accounts.length > 1 && (
+                <select
+                  aria-label="Выбрать счёт из БД"
+                  className="w-full rounded border border-[#b8d9db] bg-[#f6fbfb] px-2 py-1 text-[12px] text-[#075a65] focus:outline-[#087481]"
+                  value={account}
+                  disabled={busy || saving}
+                  onChange={(e) => {
+                    setChanges({ ...changes, account: e.target.value });
+                    setError('');
+                  }}
+                >
+                  {draft.known_accounts.map((ka) => (
+                    <option key={ka.account} value={ka.account}>
+                      {ka.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <input aria-label="Счёт получателя" className={fieldStyle} value={account}
+                placeholder="Введите счёт" disabled={busy || saving} maxLength={64}
+                onChange={e => { setChanges({ ...changes, account: e.target.value }); setError(''); } } />
+            </div>
           )}</dd>
         </div>
         <div>

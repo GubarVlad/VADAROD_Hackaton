@@ -1,5 +1,6 @@
 import type {
   Account,
+  BankInfoPayload,
   ChatMessage,
   Company,
   CurrencyRate,
@@ -31,6 +32,12 @@ export interface DatabaseAdapter {
   getDocuments(status?: DocumentStatus | 'Все'): Promise<DocumentItem[]>;
   toggleDocumentFavorite(docId: string): Promise<DocumentItem[]>;
   signPendingDocuments(): Promise<DocumentItem[]>;
+  signDocument(docId: string): Promise<DocumentItem[]>;
+  updateDocument(
+    docId: string,
+    payload: NewPaymentPayload & { status: 'Черновик' | 'На подпись' }
+  ): Promise<DocumentItem[]>;
+  getInfoData(): Promise<BankInfoPayload | null>;
   createPayment(payload: NewPaymentPayload): Promise<{
     document: DocumentItem;
     transaction: Transaction;
@@ -107,6 +114,42 @@ class LocalStorageDatabaseAdapter implements DatabaseAdapter {
     );
     writeStorage(STORAGE_KEYS.documents, updated);
     return updated;
+  }
+
+  async signDocument(docId: string): Promise<DocumentItem[]> {
+    const all = readStorage(STORAGE_KEYS.documents, INITIAL_DOCUMENTS);
+    const updated = all.map((d) =>
+      d.id === docId ? { ...d, status: 'Исполнен' as DocumentStatus } : d
+    );
+    writeStorage(STORAGE_KEYS.documents, updated);
+    return updated;
+  }
+
+  async updateDocument(
+    docId: string,
+    payload: NewPaymentPayload & { status: 'Черновик' | 'На подпись' }
+  ): Promise<DocumentItem[]> {
+    const all = readStorage(STORAGE_KEYS.documents, INITIAL_DOCUMENTS);
+    const updated = all.map((d) =>
+      d.id === docId
+        ? {
+            ...d,
+            status: payload.status,
+            amount: payload.amount,
+            customerName: payload.recipientName,
+            fromAccount: payload.fromAccountId,
+            recipientAccount: payload.recipientAccount,
+            recipientUnp: payload.recipientUnp,
+            purpose: payload.purpose,
+          }
+        : d
+    );
+    writeStorage(STORAGE_KEYS.documents, updated);
+    return updated;
+  }
+
+  async getInfoData(): Promise<BankInfoPayload | null> {
+    return null;
   }
 
   async createPayment(payload: NewPaymentPayload) {
@@ -198,7 +241,7 @@ interface DashboardPayload {
 
 class SqliteApiDatabaseAdapter implements DatabaseAdapter {
   private fallback = new LocalStorageDatabaseAdapter();
-  private activeClientId: string = '2000000020';
+  private activeClientId: string = '';
 
   private async fetchDashboard(clientId?: string): Promise<DashboardPayload> {
     const target = clientId || this.activeClientId;
@@ -227,6 +270,9 @@ class SqliteApiDatabaseAdapter implements DatabaseAdapter {
     if (companyId) this.activeClientId = companyId;
     try {
       const data = await this.fetchDashboard(companyId || this.activeClientId);
+      if (!this.activeClientId && data.companies.length) {
+        this.activeClientId = data.companies[0].id;
+      }
       return data.accounts;
     } catch {
       return this.fallback.getAccounts(companyId);
@@ -268,13 +314,78 @@ class SqliteApiDatabaseAdapter implements DatabaseAdapter {
 
   async signPendingDocuments(): Promise<DocumentItem[]> {
     try {
-      await fetch(
+      const res = await fetch(
         `${API_CONFIG.baseUrl}/v1/documents/${this.activeClientId}/sign-pending`,
         { method: 'POST' }
       );
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        throw new Error(err?.detail || 'Ошибка подписания документов');
+      }
       return await this.getDocuments();
-    } catch {
+    } catch (e) {
+      if (e instanceof Error && e.message !== 'Failed to fetch') throw e;
       return this.fallback.signPendingDocuments();
+    }
+  }
+
+  async signDocument(docId: string): Promise<DocumentItem[]> {
+    try {
+      const res = await fetch(
+        `${API_CONFIG.baseUrl}/v1/documents/${this.activeClientId}/${docId}/sign`,
+        { method: 'POST' }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        throw new Error(err?.detail || 'Ошибка подписания документа');
+      }
+      return await this.getDocuments();
+    } catch (e) {
+      if (e instanceof Error && e.message !== 'Failed to fetch') throw e;
+      return this.fallback.signDocument(docId);
+    }
+  }
+
+  async updateDocument(
+    docId: string,
+    payload: NewPaymentPayload & { status: 'Черновик' | 'На подпись' }
+  ): Promise<DocumentItem[]> {
+    try {
+      const res = await fetch(
+        `${API_CONFIG.baseUrl}/v1/documents/${this.activeClientId}/${docId}/update`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            from_account: payload.fromAccountId,
+            recipient_name: payload.recipientName,
+            recipient_account: payload.recipientAccount,
+            recipient_unp: payload.recipientUnp,
+            amount: payload.amount,
+            purpose: payload.purpose,
+            status: payload.status,
+          }),
+        }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        throw new Error(err?.detail || 'Ошибка обновления документа');
+      }
+      return await this.getDocuments();
+    } catch (e) {
+      if (e instanceof Error && e.message !== 'Failed to fetch') throw e;
+      return this.fallback.updateDocument(docId, payload);
+    }
+  }
+
+  async getInfoData(): Promise<BankInfoPayload | null> {
+    try {
+      const qs = this.activeClientId ? `?client_id=${encodeURIComponent(this.activeClientId)}` : '';
+      const res = await fetch(`${API_CONFIG.baseUrl}/v1/info${qs}`);
+      if (!res.ok) return null;
+      return (await res.json()) as BankInfoPayload;
+    } catch {
+      return null;
     }
   }
 
@@ -284,13 +395,14 @@ class SqliteApiDatabaseAdapter implements DatabaseAdapter {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          client_id: Number(this.activeClientId),
+          client_id: Number(this.activeClientId || '101'),
           from_account: payload.fromAccountId,
           recipient_name: payload.recipientName,
           recipient_account: payload.recipientAccount,
           recipient_unp: payload.recipientUnp,
           amount: payload.amount,
           purpose: payload.purpose,
+          mode: payload.mode || 'execute',
         }),
       });
       if (!res.ok) {

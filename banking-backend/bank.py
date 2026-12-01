@@ -176,7 +176,9 @@ def sign(request: Request, client: int, ident: int):
             raise HTTPException(409,"Черновик изменился")
         fields = attrs(doc)
         amount = minor(fields[AMOUNT])
-        allowed, limit = settings(conn,client,fields[ACCOUNT])
+        allowed, limit, _, allow_payments = settings(conn,client,fields[ACCOUNT])
+        if not allow_payments:
+            raise HTTPException(403,"Подготовка и проведение платежей отключены в настройках доступа ИИ.")
         safety = conn.execute("SELECT * FROM draft_safety WHERE draft=?",(approval["public_id"],)).fetchone()
         if not allowed and (not safety or safety["uses_history"]):
             raise HTTPException(403,HISTORY_DISABLED)

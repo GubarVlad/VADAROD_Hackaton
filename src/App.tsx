@@ -39,7 +39,8 @@ export function App() {
     open: boolean;
     title: string;
     currency: CurrencyCode;
-  }>({ open: false, title: 'Платёж внутри РБ', currency: 'BYN' });
+    editingDoc?: DocumentItem | null;
+  }>({ open: false, title: 'Платёж внутри РБ', currency: 'BYN', editingDoc: null });
 
   const [smsSignState, setSmsSignState] = useState<{
     open: boolean;
@@ -126,21 +127,86 @@ export function App() {
       onConfirm: async () => {
         const updated = await db.signPendingDocuments();
         setDocuments(updated);
+        await loadData(activeCompany?.id);
         notify('Документы успешно подписаны по СМС');
       },
     });
   };
 
-  const handleSubmitPayment = async (payload: NewPaymentPayload) => {
+  const handleSignDocument = async (doc: DocumentItem) => {
+    setSmsSignState({
+      open: true,
+      title: 'Подписание по СМС',
+      description: `Документ №${doc.id} для ${doc.customerName} на сумму ${doc.amount.toLocaleString('ru-RU')} ${doc.currency}`,
+      onConfirm: async () => {
+        await db.signDocument(doc.id);
+        await loadData(activeCompany?.id);
+        notify(`Документ №${doc.id} подписан по СМС и исполнен`);
+      },
+    });
+  };
+
+  const handleSendToSign = async (doc: DocumentItem) => {
+    await db.updateDocument(doc.id, {
+      kindTitle: doc.docType,
+      fromAccountId: doc.fromAccount || accounts[0]?.id || '',
+      recipientName: doc.customerName,
+      recipientAccount: doc.recipientAccount || '',
+      recipientUnp: doc.recipientUnp || '',
+      amount: doc.amount,
+      currency: doc.currency,
+      purpose: doc.purpose || 'Оплата по договору',
+      status: 'На подпись',
+    });
+    await loadData(activeCompany?.id);
+    notify(`Документ №${doc.id} отправлен на подпись`);
+  };
+
+  const handleEditDocument = (doc: DocumentItem) => {
+    setPaymentModal({
+      open: true,
+      title: doc.docType,
+      currency: doc.currency,
+      editingDoc: doc,
+    });
+  };
+
+  const handleSubmitPayment = async (payload: NewPaymentPayload, editingDocId?: string) => {
+    const mode = payload.mode || 'execute';
+    if (mode === 'draft' || mode === 'sign_later') {
+      const targetStatus = mode === 'sign_later' ? 'На подпись' : 'Черновик';
+      if (editingDocId) {
+        await db.updateDocument(editingDocId, { ...payload, status: targetStatus });
+        await loadData(activeCompany?.id);
+        notify(
+          mode === 'sign_later'
+            ? `Документ №${editingDocId} обновлён и отправлен на подпись`
+            : `Черновик №${editingDocId} сохранён`
+        );
+      } else {
+        await db.createPayment(payload);
+        await loadData(activeCompany?.id);
+        notify(
+          mode === 'sign_later'
+            ? 'Документ сохранён со статусом «На подпись»'
+            : 'Черновик сохранён в разделе «Документы»'
+        );
+      }
+      return;
+    }
+
     setSmsSignState({
       open: true,
       title: 'Подтверждение платежа',
       description: `${payload.kindTitle} для ${payload.recipientName} на сумму ${payload.amount.toLocaleString('ru-RU')} ${payload.currency}`,
       onConfirm: async () => {
-        const res = await db.createPayment(payload);
-        setAccounts(res.accounts);
-        setDocuments(await db.getDocuments());
-        setTransactions(await db.getTransactions());
+        if (editingDocId) {
+          await db.updateDocument(editingDocId, { ...payload, status: 'На подпись' });
+          await db.signDocument(editingDocId);
+        } else {
+          await db.createPayment(payload);
+        }
+        await loadData(activeCompany?.id);
         notify(
           `Платёж на ${payload.amount.toLocaleString('ru-RU')} ${payload.currency} подписан по СМС и отправлен`
         );
@@ -153,6 +219,7 @@ export function App() {
       open: true,
       title: opt.title,
       currency: opt.defaultCurrency,
+      editingDoc: null,
     });
   };
 
@@ -198,6 +265,9 @@ export function App() {
                   documents={documents}
                   onToggleFavorite={handleToggleFavorite}
                   onSignAllPending={handleSignPendingDocs}
+                  onSignDocument={handleSignDocument}
+                  onSendToSign={handleSendToSign}
+                  onEditDocument={handleEditDocument}
                   onNotify={notify}
                 />
               )}
@@ -236,10 +306,11 @@ export function App() {
 
             <PaymentFormModal
               open={paymentModal.open}
-              onClose={() => setPaymentModal((p) => ({ ...p, open: false }))}
+              onClose={() => setPaymentModal((p) => ({ ...p, open: false, editingDoc: null }))}
               kindTitle={paymentModal.title}
               defaultCurrency={paymentModal.currency}
               accounts={accounts}
+              initialDoc={paymentModal.editingDoc}
               onSubmitPayment={handleSubmitPayment}
             />
 

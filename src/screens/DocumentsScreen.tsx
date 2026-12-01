@@ -7,6 +7,9 @@ interface DocumentsScreenProps {
   documents: DocumentItem[];
   onToggleFavorite: (docId: string) => void;
   onSignAllPending: () => Promise<void>;
+  onSignDocument: (doc: DocumentItem) => Promise<void>;
+  onSendToSign: (doc: DocumentItem) => Promise<void>;
+  onEditDocument: (doc: DocumentItem) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -40,6 +43,9 @@ export const DocumentsScreen: React.FC<DocumentsScreenProps> = ({
   documents,
   onToggleFavorite,
   onSignAllPending,
+  onSignDocument,
+  onSendToSign,
+  onEditDocument,
   onNotify,
 }) => {
   const [selectedStatus, setSelectedStatus] = useState<DocumentStatus | 'Все'>('Все');
@@ -228,18 +234,53 @@ export const DocumentsScreen: React.FC<DocumentsScreenProps> = ({
             <div>
               <p className="text-[12px] text-[#75838a]">Контрагент / Счёт</p>
               <p className="text-[#1a2124] font-medium">{activeDoc.customerName}</p>
+              {activeDoc.recipientAccount && (
+                <p className="text-[12px] text-[#546269] mt-0.5">{activeDoc.recipientAccount}</p>
+              )}
+              {activeDoc.purpose && (
+                <p className="text-[12px] text-[#546269] mt-1">{activeDoc.purpose}</p>
+              )}
             </div>
-            {activeDoc.status === 'На подпись' && (
-              <button
-                type="button"
-                onClick={async () => {
-                  await onSignAllPending();
-                  setActiveDoc(null);
-                }}
-                className="w-full h-[44px] rounded-[12px] bg-[#087481] text-white font-medium cursor-pointer"
-              >
-                Подписать ЭЦП
-              </button>
+            {(activeDoc.status === 'На подпись' || activeDoc.status === 'Черновик') && (
+              <div className="space-y-2 pt-1">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const doc = activeDoc;
+                    setActiveDoc(null);
+                    await onSignDocument(doc);
+                  }}
+                  className="w-full h-[44px] rounded-[12px] bg-[#087481] hover:bg-[#06636e] text-white font-medium cursor-pointer"
+                >
+                  Подписать по СМС
+                </button>
+                <div className={activeDoc.status === 'Черновик' ? 'grid grid-cols-2 gap-2' : 'grid grid-cols-1'}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const doc = activeDoc;
+                      setActiveDoc(null);
+                      onEditDocument(doc);
+                    }}
+                    className="h-[40px] rounded-[12px] bg-[#eef6f7] hover:bg-[#dfeff1] text-[#075a65] text-[13px] font-semibold cursor-pointer"
+                  >
+                    Редактировать
+                  </button>
+                  {activeDoc.status === 'Черновик' && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const doc = activeDoc;
+                        setActiveDoc(null);
+                        await onSendToSign(doc);
+                      }}
+                      className="h-[40px] rounded-[12px] bg-white border border-[#d6e7ea] hover:bg-[#f6fbfb] text-[#1a2124] text-[13px] font-medium cursor-pointer"
+                    >
+                      На подпись
+                    </button>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         )}

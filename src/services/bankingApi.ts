@@ -10,6 +10,14 @@ export interface Session {
   account_number: string;
 }
 
+export interface SessionSummary {
+  session_id: string;
+  client_id: number;
+  account_number: string;
+  title: string;
+  turns_count: number;
+}
+
 export interface PaymentDraft {
   recipient_unp?: string | null;
   recipient_bic?: string | null;
@@ -21,6 +29,13 @@ export interface PaymentDraft {
   currency: 'BYN';
   purpose: string | null;
   recipient_warning?: string | null;
+  known_accounts?: Array<{ account: string; label: string; unp?: string; bic?: string }>;
+}
+
+export interface RiskAssessment {
+  level: 'GREEN' | 'YELLOW' | 'RED';
+  warnings: string[];
+  block_reason?: string | null;
 }
 
 export interface ChatReply {
@@ -39,10 +54,13 @@ export interface ChatReply {
   draft: PaymentDraft | null;
   assumptions: string[];
   steps: string[];
+  risk_assessment?: RiskAssessment | null;
 }
 
 export interface SafetySettings {
   allow_history: boolean;
+  allow_balance: boolean;
+  allow_payments: boolean;
   limit_minor: number;
 }
 
@@ -114,6 +132,10 @@ const audioTypes: Record<string, string> = {
 };
 
 export const banking = {
+  sessions: (client_id?: number) =>
+    request<SessionSummary[]>(
+      client_id !== undefined ? `/sessions?client_id=${client_id}` : '/sessions'
+    ),
   history: (id: string) => request<{session: Session; turns: {question: string; answer: string}[]}>(`/sessions/${id}/history`),
   clients: () => request<Client[]>('/clients'),
   session: (client_id: number, account_number: string) =>
