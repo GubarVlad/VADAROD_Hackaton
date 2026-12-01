@@ -328,20 +328,6 @@ async def chat(request: Request, ident: str, body: ChatIn):
             return finish(request,ctx,reply("answer",f"На выбранном счёте доступно {bal['balance']} BYN.",
                                             facts=bal,steps=["Получен актуальный баланс из API"]))
         if operation not in {"repeat","search","forecast","payment"}:
-            if hasattr(provider, "chat_reply"):
-                with db(request) as conn:
-                    bal_row = conn.execute("SELECT balance FROM accounts WHERE client=? AND number=?", (ctx["client"], ctx["account"])).fetchone()
-                    client_obj = payload(conn, "clients", ctx["client"])
-                    docs_rows = [json.loads(r[0]) for r in conn.execute("SELECT payload FROM documents WHERE client=?", (ctx["client"],))]
-                bal_str = money(bal_row[0]) if bal_row else "0.00"
-                ctx_summary = (
-                    f"Клиент: {client_obj.get('name')}, УНП: {client_obj.get('unp')}, "
-                    f"Счёт: {ctx['account']}, Баланс: {bal_str} BYN, "
-                    f"Всего документов в истории: {len(docs_rows)}."
-                )
-                llm_answer = await provider.chat_reply(text, ctx_summary)
-                if llm_answer:
-                    return finish(request, ctx, reply("answer", llm_answer, steps=["Сформирован ответ локальной LLM с учётом данных счёта"]))
             return finish(request,ctx,reply("answer","Могу показать баланс, найти платёж, рассчитать остаток или подготовить повтор."))
         query = intent["recipient"] or pending.get("recipient","")
         # A document selection is accepted only from candidates saved for this session.
@@ -386,8 +372,14 @@ async def chat(request: Request, ident: str, body: ChatIn):
 
         if operation == "payment":
             cps = await call("GET",prefix+"/counterparties","get_counterparties")
-            matches = [c for c in cps if contains(text,c["name"]) or c["unp"] in text]
-            if not matches and pending.get("intent")=="payment" and not action_words:
+            unps = set(re.findall(r"\bУНП\s*[:№]?\s*(\d{9})\b",text,re.I))
+            ibans = set(re.findall(r"\bBY\d{2}[A-Z0-9]{24}\b",text.upper()))
+            if unps or ibans:
+                matches = [c for c in cps if (not unps or c["unp"] in unps)
+                           and (not ibans or c["account"].upper() in ibans)]
+            else:
+                matches = [c for c in cps if contains(text,c["name"])]
+            if not matches and not (unps or ibans) and pending.get("intent")=="payment" and not action_words:
                 matches = [c for c in cps if c["counterparty_id"] == pending.get("counterparty")]
             followup = pending if pending.get("intent")=="payment" and not action_words else {}
             amount_text = named or followup.get("amount")

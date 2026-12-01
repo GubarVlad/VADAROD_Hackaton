@@ -83,8 +83,8 @@ async def transcribe(request: Request):
     try:
         async with httpx.AsyncClient(timeout=40, trust_env=False) as client:
             result = await client.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                headers={"Authorization":"Bearer " + provider.api_key},
-                data={"model":"whisper-large-v3-turbo","language":"ru"},
+                headers={"Authorization":"Bearer " + provider.audio_api_key},
+                data={"model":provider.audio_model,"language":"ru"},
                 files={"file":(f"voice.{suffix}",data,media)})
             result.raise_for_status()
             text = result.json()["text"].strip()
@@ -95,7 +95,7 @@ async def transcribe(request: Request):
 
 def suggest(text):
     flat = " ".join(text.split())
-    unp = re.search(r"\bУНП\s*[:№]?\s*(\d{9})\b", flat, re.I) or re.search(r"\b(\d{9})\b", flat)
+    unp = re.search(r"\bУНП\s*[:№]?\s*(\d{9})\b", flat, re.I)
     iban = re.search(r"\b(BY\d{2}[A-Z0-9]{24})\b", flat, re.I)
     org = re.search(r"((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО)\s+[«\"']?[А-Яа-яЁёA-Za-z0-9\- ]{2,40}[»\"']?)", flat)
 
@@ -132,8 +132,6 @@ def suggest(text):
 
     if any(purpose_lines):
         parts.append("назначение: " + " ".join(purpose_lines).strip())
-    elif parts:
-        parts.append("назначение: Оплата по счёту")
 
     return ", ".join(parts)[:1500] if parts else ""
 

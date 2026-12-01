@@ -5,13 +5,15 @@ from pathlib import Path
 from typing import Literal, Optional, Protocol
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 ROUTES = {"balance":"balance","search":"find_transaction","repeat":"prepare_repeat",
           "forecast":"forecast_rent","explain":"explain_draft","payment":"prepare_payment"}
 
 
 class ParsedIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     intent: Literal["balance", "search", "repeat", "forecast", "explain", "payment", "unknown"]
     recipient: str
     amount: str
@@ -34,7 +36,8 @@ def intent_messages(text, pending, catalog):
         "Missing values are empty strings. Date fields only for explicit dates or months, ISO YYYY-MM-DD. "
         "Fixture date December 1 2026. A question about having enough money means forecast. "
         "Search past payments means search. Repeat past payment means repeat. New payment means payment. "
-        "Previous pending intent may determine a short follow-up. Unrelated requests mean unknown. "
+        "A pending intent is only for a reply supplying an amount, recipient, purpose or selected document. "
+        "Unrelated requests, for example Я хочу пиццы, always mean unknown even when an intent is pending. "
         "Catalog: " + json.dumps({key:catalog[value] for key,value in ROUTES.items()},ensure_ascii=False) +
         ". Pending intent: " + str(pending))
     return [{"role":"system","content":instructions},{"role":"user","content":text}]
@@ -74,7 +77,10 @@ def local_rule_classify(text: str, pending: Optional[str]) -> ParsedIntent:
         intent = "balance"
     elif re.search(r"найди|покажи.*плат|последн.*плат|операц|истори", lower):
         intent = "search"
-    elif pending in ("balance", "search", "repeat", "forecast", "explain", "payment"):
+    elif pending in ("search", "repeat", "forecast", "payment") and (
+        recipient or re.fullmatch(r"\d+(?:[.,]\d{1,2})?(?:\s*(?:byn|руб(?:лей|ля)?))?", lower)
+        or re.match(r"(?:унп|iban|назначение)\s*[:№]?", lower)
+    ):
         intent = pending  # type: ignore[assignment]
     else:
         intent = "unknown"
@@ -113,53 +119,32 @@ class OllamaIntentProvider:
         except (httpx.HTTPError, ValueError, KeyError):
             return fast
 
-    async def chat_reply(self, text: str, context_info: str) -> Optional[str]:
-        system = (
-            "Ты — ИИ-ассистент бизнес-банка СБЕР Бизнес (Беларусь, валюта BYN). "
-            "Отвечай кратко, по делу, на русском языке. "
-            "Используй только факты из контекста ниже; не выдумывай суммы, счета или операции. "
-            f"Контекст клиента:\n{context_info}"
-        )
-        try:
-            async with httpx.AsyncClient(timeout=45, trust_env=False) as client:
-                response = await client.post(
-                    self.url,
-                    json={
-                        "model": self.model,
-                        "stream": False,
-                        "keep_alive": "30m",
-                        "messages": [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": text},
-                        ],
-                        "options": {"temperature": 0.2, "num_predict": 140},
-                    },
-                )
-                response.raise_for_status()
-                content = response.json()["message"]["content"].strip()
-                return content or None
-        except (httpx.HTTPError, ValueError, KeyError):
-            return None
-
 
 class GroqIntentProvider:
     audit_step = "groq_classify"
     fixture = "groq-fixtures.sqlite"
 
     def __init__(self):
-        self.model = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
+        self.model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
         self.api_key = os.environ.get("GROQ_API_KEY")
+        self.audio_api_key = os.environ.get("GROQ_AUDIO_API_KEY") or self.api_key
+        self.audio_model = os.environ.get("GROQ_AUDIO_MODEL", "whisper-large-v3-turbo")
         if not self.api_key:
             raise ValueError("GROQ_API_KEY is required for INTENT_PROVIDER=groq")
 
     async def classify(self, text: str, pending: Optional[str], catalog: dict) -> ParsedIntent:
         messages = intent_messages(text, pending, catalog)
         messages[0]["content"] += " Return JSON keys intent, recipient, amount, date_from, date_to, all strings."
+        payload = {"model": self.model, "messages": messages, "temperature": 0,
+                   "max_completion_tokens": 700, "response_format": {"type": "json_object"}}
+        if self.model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+            payload["reasoning_effort"] = "low"
+            payload["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "banking_intent", "strict": True, "schema": ParsedIntent.model_json_schema(),
+            }}
         async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
             response = await client.post("https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": "Bearer " + self.api_key},
-                json={"model": self.model, "messages": messages, "temperature": 0,
-                      "max_completion_tokens": 250, "response_format": {"type": "json_object"}})
+                headers={"Authorization": "Bearer " + self.api_key}, json=payload)
             response.raise_for_status()
         return ParsedIntent.model_validate_json(response.json()["choices"][0]["message"]["content"])
 

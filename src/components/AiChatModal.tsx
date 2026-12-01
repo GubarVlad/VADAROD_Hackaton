@@ -163,16 +163,12 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
       .then(async (list) => {
         if (!active) return;
         const available = list.filter((item) => item.accounts.length);
-        setClients(available);
         const firstClient = available[0];
-        const firstAcc = firstClient?.accounts[0] ?? '';
-        setClient(firstClient?.client_id);
-        setAccount(firstAcc);
-        if (!available.length) {
+        if (!firstClient) {
           setError('В тестовом банке нет доступных счетов.');
           return;
         }
-        // Auto-connect first session so user can chat immediately
+        const firstAcc = firstClient.accounts[0];
         try {
           const next = await banking.session(firstClient.client_id, firstAcc);
           const saved = await banking.settings(next.session_id);
@@ -183,6 +179,13 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
         } catch (err) {
           if (active) {
             setError(err instanceof Error ? err.message : 'Не удалось подключить сессию.');
+            setShowSetup(true);
+          }
+        } finally {
+          if (active) {
+            setClient(firstClient.client_id);
+            setAccount(firstAcc);
+            setClients(available);
           }
         }
       })
