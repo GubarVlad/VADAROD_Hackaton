@@ -41,11 +41,44 @@ interface Message {
 type Outcome = 'executed' | 'accepted' | 'cancelled';
 
 const iconBtnClass =
-  'w-[40px] h-[40px] rounded-full bg-[#eef6f7] text-[#087481] hover:bg-[#dff0f2] flex items-center justify-center active:scale-95 transition disabled:opacity-50 cursor-pointer shrink-0';
+  'w-[44px] h-[44px] rounded-full bg-[#eef6f7] text-[#087481] hover:bg-[#dff0f2] flex items-center justify-center active:scale-95 transition disabled:opacity-50 cursor-pointer shrink-0';
 const chipClass =
-  'px-3 py-1.5 rounded-full bg-white border border-[#087481]/25 text-[#087481] text-[12px] font-medium hover:bg-[#e1f3f5] active:scale-95 transition shadow-xs disabled:opacity-50 cursor-pointer';
+  'px-3.5 py-2 rounded-full bg-white border border-[#d6e7ea] text-[#075a65] text-[13px] font-medium hover:bg-[#eef6f7] active:scale-95 transition shadow-2xs disabled:opacity-50 cursor-pointer';
 const controlClass =
-  'min-h-[38px] w-full rounded-[10px] border border-[#cbdfe1] bg-white px-2.5 text-[13px] text-[#1a2124] focus:outline-none focus:border-[#087481]';
+  'min-h-[42px] w-full rounded-[12px] border border-[#d6e7ea] bg-[#f8fbfb] px-3 text-[14px] text-[#1a2124] focus:outline-none focus:border-[#087481] focus:bg-white';
+
+function ToggleSwitch({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className="w-full py-2.5 flex items-center justify-between gap-3 text-left cursor-pointer"
+    >
+      <span className="text-[14.5px] text-[#1a2124]">{label}</span>
+      <span
+        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+          checked ? 'bg-[#087481]' : 'bg-[#cbd5d9]'
+        }`}
+      >
+        <span
+          className={`inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+            checked ? 'translate-x-5' : 'translate-x-0.5'
+          }`}
+        />
+      </span>
+    </button>
+  );
+}
 
 const suggestedActions = [
   { label: 'Показать баланс', value: 'Покажи баланс' },
@@ -344,22 +377,25 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
 
   function extract(kind: 'photo' | 'voice', file: Blob, page = 1) {
     void run(async () => {
-      setShowMedia(true);
-      setPdfFile(file instanceof File && /\.pdf$/i.test(file.name) ? file : undefined);
-      setPdfPage(page);
-      setPhotoOffer(false);
-      setRecognized('');
-      setRecognitionHint('');
-      if (kind === 'photo') setInput('');
+      if (kind === 'photo') {
+        setShowMedia(false);
+        setPdfFile(file instanceof File && /\.pdf$/i.test(file.name) ? file : undefined);
+        setPdfPage(page);
+        setPhotoOffer(false);
+        setRecognized('');
+        setRecognitionHint('');
+        setInput('');
+      }
       const reply =
         kind === 'photo' && file instanceof File
           ? await banking.recognize(file, session?.session_id, page)
           : await banking.transcribe(file);
-      setRecognized(reply.text);
       if (kind === 'voice') {
         setInput(reply.suggested_message || reply.text);
-        setRecognitionHint('Проверьте расшифровку и отправьте сообщение.');
-      } else if (reply.text.trim()) {
+        return;
+      }
+      setRecognized(reply.text);
+      if (reply.text.trim()) {
         setInput(reply.suggested_message || '');
         if (!reply.suggested_message) {
           setRecognitionHint('Текст прочитан, но реквизиты не выделились. Снимите крупнее блок получателя или впишите название и сумму в поле сообщения.');
@@ -418,7 +454,8 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
           if (!chunks.length || (monitored && audibleFrames < 2)) {
             setError('В записи не слышно голоса. Проверьте выбранный микрофон и повторите запись.');
           } else {
-            extract('voice', new Blob(chunks, { type: active.mimeType }));
+            const mime = active.mimeType || chunks[0]?.type || '';
+            extract('voice', new Blob(chunks, { type: mime }));
           }
         };
         recorder.current = active;
@@ -438,7 +475,11 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     if (navigator.mediaDevices?.getUserMedia) {
       try {
         const s = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' },
+          video: {
+            facingMode: 'environment',
+            width: { ideal: 3840 },
+            height: { ideal: 2160 },
+          },
           audio: false,
         });
         camStream.current = s;
@@ -490,11 +531,26 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     }, 1100);
   }
 
-  function capturePhoto() {
+  async function capturePhoto() {
     const video = camVideoRef.current;
     if (!video) return;
-    const vw = video.videoWidth || 640;
-    const vh = video.videoHeight || 480;
+    const track = camStream.current?.getVideoTracks()?.[0];
+    const ImageCaptureCtor = (window as unknown as {
+      ImageCapture?: new (t: MediaStreamTrack) => { takePhoto: () => Promise<Blob> };
+    }).ImageCapture;
+    if (track && ImageCaptureCtor && camZoom === 1) {
+      try {
+        const blob = await new ImageCaptureCtor(track).takePhoto();
+        const file = new File([blob], 'photo.jpg', { type: blob.type || 'image/jpeg' });
+        stopCamera();
+        extract('photo', file);
+        return;
+      } catch {
+        // fallback to high-res canvas capture below
+      }
+    }
+    const vw = video.videoWidth || 1920;
+    const vh = video.videoHeight || 1080;
     const sw = vw / camZoom;
     const sh = vh / camZoom;
     const sx = (vw - sw) / 2;
@@ -513,10 +569,59 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
           }
         },
         'image/jpeg',
-        0.9
+        0.95
       );
     }
     stopCamera();
+  }
+
+  function getContextualSuggestions(reply?: ChatReply): { label: string; value: string }[] {
+    if (!reply) {
+      const items: { label: string; value: string }[] = [];
+      if (allowBalance) items.push({ label: 'Баланс счёта', value: 'Покажи баланс' });
+      if (allowHistory) items.push({ label: 'Последний платёж', value: 'Покажи последний платёж' });
+      if (allowBalance && allowHistory) {
+        items.push({ label: 'Прогноз остатка', value: 'Хватит ли денег, если повторить последний платёж?' });
+      }
+      if (allowPayments) items.push({ label: 'Открыть черновик', value: 'Открой последний черновик' });
+      return items;
+    }
+    if (reply.options?.length) return reply.options;
+    if (reply.status === 'error') {
+      const items: { label: string; value: string }[] = [
+        { label: 'Настроить доступ', value: '__OPEN_SETUP__' },
+      ];
+      if (allowBalance) items.push({ label: 'Баланс счёта', value: 'Покажи баланс' });
+      return items;
+    }
+    if (reply.status === 'confirmation_required') {
+      return allowBalance ? [{ label: 'Баланс счёта', value: 'Покажи баланс' }] : [];
+    }
+    if (reply.status === 'executed' || reply.status === 'accepted') {
+      const items: { label: string; value: string }[] = [];
+      if (allowBalance) items.push({ label: 'Проверить остаток', value: 'Покажи баланс' });
+      if (allowHistory) items.push({ label: 'Последний платёж', value: 'Покажи последний платёж' });
+      return items;
+    }
+    const facts = reply.facts as Record<string, unknown> | undefined;
+    if (facts?.source_document) {
+      const items: { label: string; value: string }[] = [];
+      if (allowPayments) items.push({ label: 'Повторить этот платёж', value: 'Повтори последний платёж' });
+      if (allowBalance) items.push({ label: 'Хватит ли денег?', value: 'Хватит ли денег на повтор?' });
+      if (allowBalance) items.push({ label: 'Баланс счёта', value: 'Покажи баланс' });
+      return items;
+    }
+    if (facts?.balance !== undefined || facts?.projected_balance !== undefined) {
+      const items: { label: string; value: string }[] = [];
+      if (allowHistory && allowPayments) items.push({ label: 'Повторить последний платёж', value: 'Повтори последний платёж' });
+      if (allowHistory) items.push({ label: 'Платежи за ноябрь', value: 'Покажи платежи за ноябрь' });
+      return items;
+    }
+    const fallback: { label: string; value: string }[] = [];
+    if (allowBalance) fallback.push({ label: 'Показать баланс', value: 'Покажи баланс' });
+    if (allowHistory) fallback.push({ label: 'Последний платёж', value: 'Покажи последний платёж' });
+    if (allowPayments) fallback.push({ label: 'Открыть черновик', value: 'Открой последний черновик' });
+    return fallback;
   }
 
   const mm = String(Math.floor(recordSeconds / 60)).padStart(2, '0');
@@ -535,11 +640,11 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
         role="dialog"
         aria-modal="true"
         aria-label="ИИ-Ассистент"
-        className="relative flex h-[94dvh] w-full max-w-[420px] flex-col overflow-hidden rounded-t-[24px] bg-[#eef6f7] shadow-2xl animate-sheet-up"
+        className="relative flex h-[94dvh] w-full max-w-[420px] flex-col overflow-hidden rounded-t-[24px] sber-page-bg shadow-2xl animate-sheet-up"
       >
-        {/* Figma Teal Header */}
+        {/* Sber Business Teal Header */}
         <header
-          className="relative flex shrink-0 items-center gap-3 overflow-hidden px-4 py-3.5 text-white"
+          className="relative flex shrink-0 items-center gap-3 overflow-hidden px-4 py-4 text-white"
           style={{
             background:
               'linear-gradient(155deg, #07505a 0%, #096b77 55%, #0d8594 100%)',
@@ -550,7 +655,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
             alt=""
             className="pointer-events-none absolute -right-16 -top-20 w-[260px] opacity-30"
           />
-          <div className="relative w-10 h-10 rounded-full bg-white/20 backdrop-blur-md flex items-center justify-center border border-white/25 shrink-0">
+          <div className="relative w-11 h-11 rounded-full bg-white/20 backdrop-blur-md flex items-center justify-center border border-white/25 shrink-0">
             <img
               src="/assets/figma/4343f.svg"
               alt=""
@@ -558,16 +663,11 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
             />
           </div>
           <div className="relative flex-1 min-w-0">
-            <div className="flex items-center gap-1.5">
-              <h2 className="text-[16px] font-semibold leading-tight">
-                ИИ-Ассистент
-              </h2>
-              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-white/20 text-[10px] font-medium">
-                <Sparkles className="w-2.5 h-2.5" /> AI
-              </span>
-            </div>
-            <p className="text-[12px] text-white/85 flex items-center gap-1.5 mt-0.5 truncate">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#34d399] shrink-0" />
+            <h2 className="text-[17px] font-semibold leading-tight truncate">
+              Помощник СБЕР Бизнес
+            </h2>
+            <p className="text-[12.5px] text-white/85 flex items-center gap-1.5 mt-0.5 truncate">
+              <span className="w-2 h-2 rounded-full bg-[#34d399] shrink-0" />
               {session
                 ? `Счёт •• ${session.account_number.slice(-4)}`
                 : 'Подключение к БД...'}
@@ -586,9 +686,9 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                 void banking.sessions(client).then(setPastSessions).catch(() => {});
               }
             }}
-            className="relative grid size-9 place-items-center rounded-full bg-white/15 hover:bg-white/25 transition cursor-pointer"
+            className="relative grid size-10 place-items-center rounded-full bg-white/15 hover:bg-white/25 transition cursor-pointer"
           >
-            <History size={18} />
+            <History size={20} />
           </button>
           <button
             type="button"
@@ -599,17 +699,17 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
               setShowHistory(false);
               if (!showSetup) thread.current?.scrollTo({ top: 0 });
             }}
-            className="relative grid size-9 place-items-center rounded-full bg-white/15 hover:bg-white/25 transition cursor-pointer"
+            className="relative grid size-10 place-items-center rounded-full bg-white/15 hover:bg-white/25 transition cursor-pointer"
           >
-            <Settings2 size={18} />
+            <Settings2 size={20} />
           </button>
           <button
             type="button"
             onClick={onClose}
             aria-label="Закрыть чат"
-            className="relative grid size-9 place-items-center rounded-full bg-white/15 hover:bg-white/25 transition cursor-pointer"
+            className="relative grid size-10 place-items-center rounded-full bg-white/15 hover:bg-white/25 transition cursor-pointer"
           >
-            <X size={18} />
+            <X size={20} />
           </button>
         </header>
 
@@ -690,69 +790,59 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
           )}
           {session && !onboardingDone && !showSetup && (
             <section
-              aria-label="Начальная настройка доступа ИИ"
-              className="mb-3 space-y-3 rounded-[16px] border border-[#087481]/30 bg-white p-4 shadow-sm animate-fade-in"
+              aria-label="Начальная настройка доступа"
+              className="mb-3 space-y-3 rounded-[18px] bg-white p-4 shadow-[0_2px_10px_rgba(11,92,102,0.06)] animate-fade-in"
             >
               <div>
-                <h3 className="text-[15px] font-semibold text-[#1a2124]">
-                  Начальная настройка доступа ИИ
+                <h3 className="text-[16px] font-semibold text-[#1a2124]">
+                  Права доступа помощника
                 </h3>
-                <p className="mt-0.5 text-[12px] text-[#546269]">
-                  Выберите, к каким данным и операциям банка будет иметь доступ ИИ-ассистент. Вы сможете изменить это в любой момент.
+                <p className="mt-0.5 text-[13px] text-[#75838a]">
+                  Настройте, к каким разделам счёта открыт доступ. Изменить можно в любой момент.
                 </p>
               </div>
-              <form onSubmit={(e) => saveSettings(e, true)} className="space-y-2.5">
-                <label className="flex items-center justify-between gap-2 text-[13px] text-[#1a2124] cursor-pointer">
-                  <span>Просмотр баланса счёта</span>
-                  <input
-                    type="checkbox"
+              <form onSubmit={(e) => saveSettings(e, true)} className="space-y-3">
+                <div className="divide-y divide-[#f1f5f7]">
+                  <ToggleSwitch
                     checked={allowBalance}
-                    onChange={(e) => setAllowBalance(e.target.checked)}
-                    className="accent-[#087481] size-4"
+                    onChange={setAllowBalance}
+                    label="Просмотр баланса счёта"
                   />
-                </label>
-                <label className="flex items-center justify-between gap-2 text-[13px] text-[#1a2124] cursor-pointer">
-                  <span>Чтение истории платежей и выписки</span>
-                  <input
-                    type="checkbox"
+                  <ToggleSwitch
                     checked={allowHistory}
-                    onChange={(e) => setAllowHistory(e.target.checked)}
-                    className="accent-[#087481] size-4"
+                    onChange={setAllowHistory}
+                    label="Чтение истории и выписки"
                   />
-                </label>
-                <label className="flex items-center justify-between gap-2 text-[13px] text-[#1a2124] cursor-pointer">
-                  <span>Подготовка черновиков платежей</span>
-                  <input
-                    type="checkbox"
+                  <ToggleSwitch
                     checked={allowPayments}
-                    onChange={(e) => setAllowPayments(e.target.checked)}
-                    className="accent-[#087481] size-4"
+                    onChange={setAllowPayments}
+                    label="Подготовка черновиков платежей"
                   />
-                </label>
-                <label className="block text-[12px] font-medium text-[#546269] pt-1">
-                  Лимит суммы одного платежа, BYN
+                </div>
+                <label className="block text-[12px] font-medium text-[#75838a] pt-1">
+                  Лимит одного платежа, BYN
                   <input
-                    className={`${controlClass} mt-1`}
+                    className={`${controlClass} mt-1.5`}
                     inputMode="decimal"
                     value={limit}
                     onChange={(e) => setLimit(e.target.value)}
                   />
                 </label>
-                <div className="flex flex-wrap gap-2 pt-1">
+                <div className="flex gap-2 pt-1">
                   <button
                     type="submit"
                     disabled={busy}
-                    className="flex-1 min-h-[38px] rounded-[10px] bg-[#087481] hover:bg-[#06636e] px-3 text-[13px] font-semibold text-white disabled:opacity-50 cursor-pointer"
+                    className="flex-1 h-[44px] rounded-[12px] bg-[#087481] hover:bg-[#06636e] px-3 text-[14px] font-medium text-white disabled:opacity-50 cursor-pointer transition"
                   >
-                    Сохранить и начать
+                    Сохранить и продолжить
                   </button>
                   <button
                     type="button"
                     disabled={busy}
                     onClick={skipOnboarding}
-                    className={chipClass}
+                    className="h-[44px] rounded-[12px] bg-[#eef6f7] hover:bg-[#e1eff1] px-4 text-[14px] font-medium text-[#075a65] cursor-pointer transition"
                   >
-                    По умолчанию
+                    Пропустить
                   </button>
                 </div>
               </form>
@@ -761,57 +851,51 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
 
           {showSetup && (
             <section
-              aria-label="Настройки доступа ИИ и счёта"
-              className="mb-3 space-y-2.5 rounded-[16px] border border-[#d6e7ea] bg-white p-3.5 shadow-xs animate-fade-in"
+              aria-label="Настройки доступа и счёта"
+              className="mb-3 space-y-3 rounded-[18px] bg-white p-4 shadow-[0_2px_10px_rgba(11,92,102,0.06)] animate-fade-in"
             >
               {session && (
                 <form
                   onSubmit={(e) => saveSettings(e, false)}
-                  className="space-y-2"
+                  className="space-y-3"
                 >
-                  <p className="text-[12px] font-semibold text-[#1a2124]">
-                    Права доступа ИИ
+                  <p className="text-[12px] font-semibold uppercase tracking-[0.4px] text-[#5e6c73]">
+                    Доступ и лимиты
                   </p>
-                  <label className="flex items-center gap-2 text-[13px] text-[#1a2124] cursor-pointer">
-                    <input
-                      type="checkbox"
+                  <div className="divide-y divide-[#f1f5f7]">
+                    <ToggleSwitch
                       checked={allowBalance}
-                      onChange={(e) => setAllowBalance(e.target.checked)}
-                      className="accent-[#087481]"
+                      onChange={setAllowBalance}
+                      label="Просмотр баланса счёта"
                     />
-                    Доступ к балансу счёта
-                  </label>
-                  <label className="flex items-center gap-2 text-[13px] text-[#1a2124] cursor-pointer">
-                    <input
-                      type="checkbox"
+                    <ToggleSwitch
                       checked={allowHistory}
-                      onChange={(e) => setAllowHistory(e.target.checked)}
-                      className="accent-[#087481]"
+                      onChange={setAllowHistory}
+                      label="Чтение истории платежей"
                     />
-                    Разрешить чтение истории
-                  </label>
-                  <label className="flex items-center gap-2 text-[13px] text-[#1a2124] cursor-pointer">
-                    <input
-                      type="checkbox"
+                    <ToggleSwitch
                       checked={allowPayments}
-                      onChange={(e) => setAllowPayments(e.target.checked)}
-                      className="accent-[#087481]"
+                      onChange={setAllowPayments}
+                      label="Подготовка платежей"
                     />
-                    Разрешить подготовку платежей
-                  </label>
-                  <label className="block text-[12px] font-medium text-[#546269]">
+                  </div>
+                  <label className="block text-[12px] font-medium text-[#75838a]">
                     Лимит платежа, BYN
                     <input
-                      className={`${controlClass} mt-1`}
+                      className={`${controlClass} mt-1.5`}
                       inputMode="decimal"
                       value={limit}
                       onChange={(e) => setLimit(e.target.value)}
                     />
                   </label>
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    <button type="submit" className={chipClass} disabled={busy}>
-                      Сохранить настройки
-                    </button>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full h-[44px] rounded-[12px] bg-[#087481] hover:bg-[#06636e] text-[14px] font-medium text-white disabled:opacity-50 cursor-pointer transition"
+                  >
+                    Сохранить настройки
+                  </button>
+                  <div className="flex flex-wrap gap-2 pt-0.5">
                     <button
                       type="button"
                       className={chipClass}
@@ -944,10 +1028,15 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
           )}
 
           <div className="space-y-3" aria-live="polite">
-            {messages.map((message) => {
+            {messages.map((message, idx) => {
               const reply = message.reply;
-              const options = message.id === greeting.id || reply?.facts?.suggest_actions
-                ? suggestedActions : reply?.options;
+              const isLast = idx === messages.length - 1;
+              const options =
+                message.id === greeting.id && messages.length === 1
+                  ? getContextualSuggestions(undefined)
+                  : isLast && message.role === 'assistant'
+                  ? getContextualSuggestions(reply)
+                  : reply?.options;
               const isUser = message.role === 'user';
               return (
                 <div
@@ -957,10 +1046,10 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                   } animate-fade-in`}
                 >
                   <div
-                    className={`max-w-[90%] whitespace-pre-wrap break-words rounded-[18px] px-4 py-3 text-[15px] leading-[22px] ${
+                    className={`max-w-[90%] whitespace-pre-wrap break-words rounded-[18px] px-4 py-3 text-[15.5px] leading-[23px] ${
                       isUser
-                        ? 'rounded-tr-[4px] bg-gradient-to-br from-[#087481] to-[#0a8695] text-white shadow-[0_3px_12px_rgba(8,116,129,0.22)]'
-                        : 'rounded-tl-[4px] bg-white text-[#1a2124] border border-[#e3eff1] shadow-[0_2px_10px_rgba(11,92,102,0.06)]'
+                        ? 'rounded-tr-[4px] bg-[#087481] text-white shadow-[0_2px_10px_rgba(8,116,129,0.2)]'
+                        : 'rounded-tl-[4px] bg-white text-[#1a2124] shadow-[0_2px_10px_rgba(11,92,102,0.06)]'
                     }`}
                   >
                     {reply?.risk_assessment && (
@@ -968,37 +1057,44 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                         <span
                           className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tracking-tight ${
                             reply.risk_assessment.level === 'GREEN'
-                              ? 'bg-[#e6f7f0] text-[#0d7a4e] border border-[#b7ebd5]'
+                              ? 'bg-[#e6f7f0] text-[#0d7a4e]'
                               : reply.risk_assessment.level === 'YELLOW'
-                              ? 'bg-[#fff4d7] text-[#8a5700] border border-[#fde09a]'
-                              : 'bg-[#fde8e8] text-[#9b1c1c] border border-[#f8c4c4]'
+                              ? 'bg-[#fff4d7] text-[#8a5700]'
+                              : 'bg-[#fde8e8] text-[#9b1c1c]'
                           }`}
                         >
                           {reply.risk_assessment.level === 'GREEN'
-                            ? '● Низкий риск (GREEN)'
+                            ? '● Проверка пройдена'
                             : reply.risk_assessment.level === 'YELLOW'
-                            ? '▲ Требует проверки (YELLOW)'
-                            : '■ Блокировка (RED)'}
+                            ? '▲ Требует проверки'
+                            : '■ Операция отклонена'}
                         </span>
                       </div>
                     )}
                     {message.text}
-                    {reply?.assumptions.length ? (
-                      <p className="mt-2 text-[12px] leading-snug text-[#4e5d64] bg-[#f4f8f9] border border-[#e2eef0] rounded-[10px] px-2.5 py-1.5">
-                        {reply.assumptions.join(' ')}
-                      </p>
-                    ) : null}
-                    {reply?.steps.length ? (
-                      <ul aria-label="Шаги агента" className="mt-2.5 flex flex-wrap gap-1.5">
-                        {reply.steps.map((step, i) => (
-                          <li
-                            key={i}
-                            className="rounded-lg bg-[#eef6f7] border border-[#d6e7ea] px-2.5 py-1 text-[12px] leading-4 text-[#075a65]"
-                          >
-                            {step}
-                          </li>
-                        ))}
-                      </ul>
+                    {(reply?.steps.length || reply?.assumptions.length) ? (
+                      <div className="mt-3 rounded-[12px] bg-[#f4f8f9] border border-[#e3eef0] p-3 text-[13px] text-[#3a464c]">
+                        <p className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#5e6c73] mb-2">
+                          Ход рассуждений
+                        </p>
+                        {reply.steps.length ? (
+                          <ol aria-label="Шаги агента" className="space-y-1.5">
+                            {reply.steps.map((step, i) => (
+                              <li key={i} className="flex items-start gap-2 leading-[18px]">
+                                <span className="mt-0.5 w-4 h-4 rounded-full bg-[#087481]/12 text-[#087481] text-[10px] font-bold flex items-center justify-center shrink-0">
+                                  {i + 1}
+                                </span>
+                                <span>{step}</span>
+                              </li>
+                            ))}
+                          </ol>
+                        ) : null}
+                        {reply.assumptions.length ? (
+                          <p className="mt-2 pt-2 border-t border-[#e3eef0] text-[12px] leading-snug text-[#5e6c73]">
+                            {reply.assumptions.join(' ')}
+                          </p>
+                        ) : null}
+                      </div>
                     ) : null}
                   </div>
 
@@ -1010,7 +1106,14 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                           type="button"
                           className={chipClass}
                           disabled={busy || !session || recording}
-                          onClick={() => send(option.value, option.label)}
+                          onClick={() => {
+                            if (option.value === '__OPEN_SETUP__') {
+                              setShowSetup(true);
+                              thread.current?.scrollTo({ top: 0 });
+                              return;
+                            }
+                            send(option.value, option.label);
+                          }}
                         >
                           {option.label}
                         </button>
@@ -1220,17 +1323,17 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                 onClick={() => setShowMedia(!showMedia)}
                 className={iconBtnClass}
               >
-                <Paperclip size={18} />
+                <Paperclip size={20} />
               </button>
 
               <input
                 aria-label="Сообщение"
-                placeholder="Спросите ИИ-ассистента…"
+                placeholder="Спросите помощника…"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 disabled={!session}
                 maxLength={1500}
-                className="min-w-0 flex-1 h-[42px] rounded-full bg-[#eef6f7] px-3.5 text-[14px] text-[#1a2124] placeholder:text-[#7f8e94] focus:outline-none focus:ring-2 focus:ring-[#087481]/30"
+                className="min-w-0 flex-1 h-[44px] rounded-full bg-[#eef6f7] px-4 text-[15px] text-[#1a2124] placeholder:text-[#7f8e94] focus:outline-none focus:ring-2 focus:ring-[#087481]/30"
               />
 
               {voiceEnabled && (
@@ -1241,7 +1344,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                   onClick={startRecording}
                   className={iconBtnClass}
                 >
-                  <Mic size={18} />
+                  <Mic size={20} />
                 </button>
               )}
 
@@ -1249,9 +1352,9 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                 type="submit"
                 aria-label="Отправить"
                 disabled={!session || !input.trim() || busy}
-                className="grid w-[42px] h-[42px] shrink-0 place-items-center rounded-full bg-[#087481] text-white disabled:opacity-50 active:scale-95 transition cursor-pointer"
+                className="grid w-[44px] h-[44px] shrink-0 place-items-center rounded-full bg-[#087481] text-white disabled:opacity-50 active:scale-95 transition cursor-pointer"
               >
-                <Send size={17} />
+                <Send size={19} />
               </button>
             </form>
           </div>

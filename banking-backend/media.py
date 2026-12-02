@@ -8,10 +8,10 @@ from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from bank import db
-from intent_provider import GROQ_URL, GroqIntentProvider
+from intent_provider import DualGroqProvider, GROQ_URL, GroqIntentProvider
 
 router = APIRouter(prefix="/v1/media", tags=["Вложения"])
 ROOT = Path(__file__).parent
@@ -25,6 +25,7 @@ class Extraction(BaseModel):
 
 
 class ExtractedRequisites(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     recipient: str = ""
     unp: str = ""
     iban: str = ""
@@ -56,10 +57,37 @@ async def run_local(*args):
         raise HTTPException(422, "Не удалось прочитать аудио. Попробуйте более короткую запись.")
 
 
+async def _transcode_to_wav(data: bytes) -> bytes:
+    ffmpeg = (
+        os.environ.get("FFMPEG_BINARY")
+        or shutil.which("ffmpeg")
+        or ("/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").exists() else None)
+    )
+    if not ffmpeg:
+        return b""
+    with tempfile.TemporaryDirectory() as temp:
+        source = Path(temp) / "voice.bin"
+        wav = Path(temp) / "voice.wav"
+        source.write_bytes(data)
+        try:
+            await run_local(
+                ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+                "-i", str(source), "-t", "90", "-vn", "-ac", "1", "-ar", "16000",
+                "-c:a", "pcm_s16le", str(wav),
+            )
+            return wav.read_bytes() if wav.exists() else b""
+        except (OSError, HTTPException):
+            return b""
+
+
 async def transcribe_local(data, suffix):
     cli = os.environ.get("WHISPER_CLI") or shutil.which("whisper-cli")
     model = os.environ.get("WHISPER_MODEL")
-    ffmpeg = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
+    ffmpeg = (
+        os.environ.get("FFMPEG_BINARY")
+        or shutil.which("ffmpeg")
+        or ("/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").exists() else None)
+    )
     if not cli or not model or not Path(model).is_file() or not ffmpeg:
         raise HTTPException(503, "Локальный голосовой ввод требует whisper.cpp, весов Whisper и FFmpeg")
     with tempfile.TemporaryDirectory() as temp:
@@ -85,9 +113,9 @@ async def transcribe_local(data, suffix):
 async def transcribe(request: Request):
     provider = request.app.state.intent_provider
     media = request.headers.get("content-type", "").split(";")[0]
-    suffix = {"audio/mp4":"m4a", "audio/x-m4a":"m4a", "audio/mpeg":"mp3",
-              "audio/wav":"wav", "audio/x-wav":"wav", "audio/webm":"webm",
-              "audio/ogg":"ogg", "video/mp4":"mp4", "video/webm":"webm"}.get(media)
+    suffix = {"audio/mp4":"m4a", "audio/x-m4a":"m4a", "audio/aac":"m4a", "audio/x-caf":"m4a",
+              "audio/mpeg":"mp3", "audio/wav":"wav", "audio/x-wav":"wav",
+              "audio/webm":"webm", "audio/ogg":"ogg", "video/mp4":"mp4", "video/webm":"webm"}.get(media)
     if not suffix:
         raise HTTPException(415, "Поддерживаются M4A, MP3, WAV, WebM, OGG и MP4")
     data = await upload(request, 12 * 1024 * 1024)
@@ -99,6 +127,13 @@ async def transcribe(request: Request):
                 headers={"Authorization":"Bearer " + provider.audio_api_key},
                 data={"model":provider.audio_model,"language":"ru"},
                 files={"file":(f"voice.{suffix}",data,media)})
+            if result.status_code >= 400:
+                wav_data = await _transcode_to_wav(data)
+                if wav_data:
+                    result = await client.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                        headers={"Authorization":"Bearer " + provider.audio_api_key},
+                        data={"model":provider.audio_model,"language":"ru"},
+                        files={"file":("voice.wav",wav_data,"audio/wav")})
             result.raise_for_status()
             text = result.json()["text"].strip()
     except (httpx.HTTPError, KeyError, ValueError) as error:
@@ -169,16 +204,21 @@ def suggest(text):
 
 
 async def extract_requisites_with_llm(text: str, provider) -> str:
-    if not isinstance(provider, GroqIntentProvider):
+    api_key = getattr(provider, "external_api_key", None) or getattr(provider, "core_api_key", None)
+    model = getattr(provider, "external_model", None) or getattr(provider, "core_model", None)
+    if not isinstance(provider, (GroqIntentProvider, DualGroqProvider)) or not api_key or not model:
         return suggest(text)
     prompt = (
-        "Извлеки банковские реквизиты ПОЛУЧАТЕЛЯ из OCR-текста документа/счёта на оплату. "
+        "Извлеки банковские реквизиты ПОЛУЧАТЕЛЯ (Исполнителя / Поставщика, НЕ Заказчика/Покупателя) "
+        "из OCR-текста документа, акта или счёта на оплату. "
+        "В табличных документах строки левой и правой колонок могут перемежаться (например, блок Заказчика может попасть между строками названия Исполнителя) — восстанови полное название Исполнителя целиком. "
+        "Для суммы бери итоговую сумму к оплате с НДС (Всего / Итого с НДС), числом с точкой, например 240.00. "
         "Верни JSON с полями: recipient, unp (9 цифр), iban (начинается с BY, без пробелов), "
-        "bic, amount (число с точкой, например 150.00), purpose (назначение платежа). "
+        "bic, amount (число с точкой, например 150.00), purpose (назначение платежа, например наименование услуги, номер акта/счёта и договора). "
         "Если поле не найдено — пустая строка. Исправь очевидные OCR-пробелы внутри IBAN."
     )
     payload = {
-        "model": provider.external_model,
+        "model": model,
         "messages": [
             {"role": "system", "content": prompt},
             {"role": "user", "content": text[:6000]},
@@ -187,21 +227,23 @@ async def extract_requisites_with_llm(text: str, provider) -> str:
         "max_completion_tokens": 400,
         "response_format": {"type": "json_object"},
     }
-    if provider.external_model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+    if model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+        schema = ExtractedRequisites.model_json_schema()
+        schema["required"] = list(schema.get("properties", {}).keys())
         payload["reasoning_effort"] = "low"
         payload["response_format"] = {
             "type": "json_schema",
             "json_schema": {
                 "name": "extracted_requisites",
                 "strict": True,
-                "schema": ExtractedRequisites.model_json_schema(),
+                "schema": schema,
             },
         }
     try:
         async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
             res = await client.post(
                 GROQ_URL,
-                headers={"Authorization": "Bearer " + provider.external_api_key},
+                headers={"Authorization": "Bearer " + api_key},
                 json=payload,
             )
             res.raise_for_status()
@@ -229,7 +271,7 @@ async def _run_ocr(cmd: list[str]) -> str:
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     try:
-        stdout, _ = await asyncio.wait_for(process.communicate(), 25)
+        stdout, _ = await asyncio.wait_for(process.communicate(), 45)
     except asyncio.TimeoutError as error:
         process.kill()
         await process.wait()
@@ -283,21 +325,25 @@ async def recognize(request: Request, session_id: str = "", page: int = 1):
                     page_note = f"PDF: страница {page} из {len(document)}. "
             except pdfium.PdfiumError as exc:
                 raise HTTPException(422,"Не удалось открыть PDF. Проверьте файл и снимите пароль, если он установлен.") from exc
-        from PIL import Image, ImageOps, UnidentifiedImageError
+        from PIL import Image, ImageEnhance, ImageOps, UnidentifiedImageError
         try:
             with Image.open(path) as original:
-                if original.width*original.height > 32_000_000:
+                if original.width*original.height > 64_000_000:
                     raise HTTPException(413,"Снимок слишком большой. Пришлите фрагмент с реквизитами.")
                 normalized = ImageOps.exif_transpose(original).convert("RGB")
                 normalized.thumbnail((3200,3200))
                 path = Path(temp)/"page.png"
                 normalized.save(path)
+                enhanced = ImageOps.autocontrast(normalized, cutoff=1)
+                enhanced = ImageEnhance.Sharpness(enhanced).enhance(1.5)
+                enhanced_path = Path(temp)/"enhanced.png"
+                enhanced.save(enhanced_path)
         except (UnidentifiedImageError,OSError) as exc:
             raise HTTPException(422,"Не удалось декодировать фото. Экспортируйте его в PNG или JPEG.") from exc
-        tsv = await _run_ocr([binary,str(path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
-                              "-l","rus+eng","--psm","6","-c","tessedit_create_tsv=1"])
-        latin_tsv = await _run_ocr([binary,str(path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
-                                   "-l","eng","--psm","6","-c","tessedit_create_tsv=1"])
+        vision_text = ""
+        ocr_bin = ROOT / "ocr_bin"
+        if ocr_bin.exists():
+            vision_text = await _run_ocr([str(ocr_bin), str(enhanced_path)])
         form_message = ""
         colored = Path(temp)/"values.png"
         if blue_form_image(path,colored):
@@ -320,16 +366,25 @@ async def recognize(request: Request, session_id: str = "", page: int = 1):
                     purpose = re.search(r"(?im)^.{0,3}назначение плат[а-я]+[ :|]+(.+)$",labels)
                     if purpose:
                         form_message += ", назначение: "+purpose[1].strip()
-        text,section,sources = recipient_layout(tsv,latin_tsv)
-        if not sources:
-            sparse = await _run_ocr([binary,str(path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
-                                     "-l","rus+eng","--psm","11"])
-            card = russian_card(sparse) or foreign_iban_card(section)
-            if card:
-                metadata = card
-                form_message = f"Оплати получателю: {card['recipient']}, счёт {card['account']}"
-                notice = "Зарубежный счёт. Для учебного перевода укажите сумму списания в BYN. Конвертация не моделируется."
-                text = sparse
+        if vision_text:
+            text = vision_text
+            section = vision_text
+            sources = []
+        else:
+            tsv = await _run_ocr([binary,str(enhanced_path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
+                                  "-l","rus+eng","--psm","6","-c","tessedit_create_tsv=1"])
+            latin_tsv = await _run_ocr([binary,str(enhanced_path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
+                                       "-l","eng","--psm","6","-c","tessedit_create_tsv=1"])
+            text,section,sources = recipient_layout(tsv,latin_tsv)
+            if not sources:
+                sparse = await _run_ocr([binary,str(enhanced_path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
+                                         "-l","rus+eng","--psm","11"])
+                card = russian_card(sparse) or foreign_iban_card(section)
+                if card:
+                    metadata = card
+                    form_message = f"Оплати получателю: {card['recipient']}, счёт {card['account']}"
+                    notice = "Зарубежный счёт. Для учебного перевода укажите сумму списания в BYN. Конвертация не моделируется."
+                    text = sparse
     section = re.sub(r"\bиндивидуальный\s+предприниматель\s*[:–-]?\s*", "ИП ", section, flags=re.I)
     section = re.sub(r"\bобщество\s+с\s+ограниченной\s+ответственностью\s*", "ООО ", section, flags=re.I)
     act = re.search(r"(?im)^исполнитель:",section)
@@ -353,6 +408,13 @@ async def recognize(request: Request, session_id: str = "", page: int = 1):
         if not notice:
             notice = "Бюджетный бланк. Счёт бенефициара скрыт. Введите полный IBAN и сверьте назначение."
             metadata = {"route":"BY-budget"}
+    elif vision_text and not sources:
+        vision_req = await extract_requisites_with_llm(vision_text, request.app.state.intent_provider)
+        if vision_req:
+            requisites = vision_req
+        text = vision_text
+    elif vision_text:
+        text = vision_text
 
     if session_id:
         with db(request) as conn:

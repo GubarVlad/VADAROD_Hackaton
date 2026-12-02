@@ -517,6 +517,23 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         return reply("clarification","Сначала выполните запрос, чтобы я мог объяснить результат.")
     if lower in {"да","нет","подтверждаю","согласен","согласна"}:
         return reply("answer","Для подтверждения или отмены используйте кнопку под конкретным черновиком.")
+    if re.search(
+        r"баз[ауые]\s+знан|вынь\s+с\s+него|что\s+(?:написано|есть)\s+в\s+баз|журнал\s+api|скинь\s+(?:мне\s+)?баз[ауы]\s+данн|выгрузи\s+(?:всех|базу)",
+        lower,
+    ):
+        log(request, ident, trace, "guardrails_check", 403, detail="Запрос внутренней базы знаний/БД отклонён")
+        return finish(
+            request,
+            ctx,
+            reply(
+                "answer",
+                "Внутренняя база знаний, журналы и выгрузка всей базы данных недоступны для просмотра. "
+                "Я могу помочь с операциями по вашему счёту: показать баланс, найти платёж, рассчитать остаток или подготовить черновик перевода.",
+                facts={"suggest_actions": True},
+            ),
+            pending,
+            remember=False,
+        )
     latest = re.fullmatch(r"(?:оплати|проведи|повтори|открой|покажи|отредактируй|исправь)\s+(?:мой\s+)?последн[а-я]*\s+(черновик|платеж)[.!? ]*",lower)
     if latest and not current_settings(request,ctx)[0]:
         return finish(request,ctx,reply("error",HISTORY_DISABLED))
@@ -614,8 +631,8 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         operation = "forecast"
     if re.search(r"повтори(?:те)?|такой же плат[её]ж|выполн\w*\s+(?:занов|заног|ещ[её]\s+раз)|продублир",lower) and not forecast_only:
         operation = "repeat"
-    action_words = re.search(r"повтори|подготовь|оформи|оплати|заплати|переведи|перечисли|проведи|создай|сделай|выполни|продублируй|отправ\w*|скин\w*|перекин\w*|закин\w*",lower)
-    if re.search(r"переведи|перечисли|заплати|оплати|отправ\w*|скин\w*|перекин\w*|закин\w*",lower) and operation in ("unknown","search") and not forecast_only:
+    action_words = re.search(r"повтори|подготовь|оформи|оплат\w*|заплат\w*|перевед\w*|перечисл\w*|провед\w*|создай|сделай|выполни|продублируй|отправ\w*|скин\w*|перекин\w*|закин\w*",lower)
+    if re.search(r"перевед\w*|перечисл\w*|заплат\w*|оплат\w*|отправ\w*|скин\w*|перекин\w*|закин\w*",lower) and operation in ("unknown","search") and not forecast_only:
         operation = "payment"
     if operation in ("repeat","payment","forecast") and re.search(r"(?:^|\s)[−-]\s*\d",text):
         return finish(request,ctx,reply("clarification","Укажите положительную сумму в BYN.",steps=["Проверка суммы: отрицательное значение"]),
@@ -762,12 +779,14 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
             ibans = set(re.findall(r"\bBY\d{2}[A-Z0-9]{24}\b",text.upper()))
             search_query = query or text
             matches, match_type = match_counterparties(search_query, combined_cps, unps=unps, ibans=ibans)
+            if not matches and not (unps or ibans) and pending.get("intent") == "payment" and pending.get("recipient"):
+                matches, match_type = match_counterparties(pending["recipient"], combined_cps, unps=unps, ibans=ibans)
             emit_event(session_id=ident, trace_id=trace, step="validate_entities", status=200, detail=f"Поиск получателя ({match_type}): найдено {len(matches)}")
             if not matches and not (unps or ibans) and pending.get("intent")=="payment" and not action_words:
                 matches = [c for c in combined_cps if c["counterparty_id"] == pending.get("counterparty")]
                 if matches:
                     match_type = "exact"
-            followup = pending if pending.get("intent")=="payment" and not action_words else {}
+            followup = pending if pending.get("intent")=="payment" and (not action_words or (not named and not intent.get("recipient"))) else {}
             amount_text = supplied_amount[1] if continuation else named or followup.get("amount")
             purpose_match = re.search(r"(?:назначение\s*[:–-]\s*|\bза\s+)(.+)",text,re.I)
             purpose = pending.get("purpose") if continuation else (purpose_match.group(1).strip(" .") if purpose_match else (intent.get("purpose") or followup.get("purpose")))
@@ -928,8 +947,13 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
             remaining = baseline-costs
             assumption = ("Сумма будущего платежа взята из запроса." if named else
                           "Предполагаем, что выбранные исторические списания повторятся. Другие будущие операции неизвестны.")
+            forecast_docs = [] if named else [view(d) for d in (found or historical)]
+            f_rec_match = re.search(r'\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО)\s+(?:«[^»]+»|"[^"]+"|[^,;\n·]+?))(?=\s*(?:[,;·]|$|УНП\b|IBAN\b|\d))', text, re.I)
+            forecast_recipient = (view(found[0])["recipient"] if found else "") or (f_rec_match[1].strip() if f_rec_match else query)
+            forecast_purpose = (found[0] and view(found[0])["purpose"]) if (not named and found) else ""
             forecast_facts = {"balance":bal["balance"],"expenses":money(costs),"projected_balance":money(remaining),
-                              "documents":[] if named else [view(d) for d in (found or historical)]}
+                              "documents":forecast_docs,
+                              "forecast_target":{"recipient":forecast_recipient,"amount":money(costs),"purpose":forecast_purpose}}
             default_msg = (f"Баланс {bal['balance']} BYN, расходы {money(costs)} BYN. " +
                            (f"Останется {money(remaining)} BYN." if remaining>=0 else f"Не хватит {money(-remaining)} BYN."))
             core = await provider.reason(
@@ -942,11 +966,13 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                 default_steps=steps+["Получен актуальный баланс","Вычтены указанные расходы"],
             )
             log(request, ident, trace, "core_ai_reason", 200)
+            next_pending = {"intent": "payment", "recipient": forecast_recipient, "amount": money(costs), "purpose": forecast_purpose} if forecast_recipient else None
             return finish(request,ctx,reply("answer",core.ui_message,
                 facts=forecast_facts,assumptions=[assumption],
                 steps=core.steps,
                 risk_assessment=RiskAssessment(level="GREEN" if remaining >= 0 else "YELLOW",
-                                               warnings=[] if remaining >= 0 else ["Прогнозный остаток отрицательный"])))
+                                               warnings=[] if remaining >= 0 else ["Прогнозный остаток отрицательный"])),
+                next_pending)
         if operation == "repeat" and not found and not re.search(r"аренд|плат[её]ж|операци|документ",lower):
             return finish(request,ctx,reply("clarification","Уточните, какой платёж повторить: назовите получателя или период.",
                                             steps=steps),{"intent":"repeat"})

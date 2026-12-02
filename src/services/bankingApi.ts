@@ -179,12 +179,11 @@ export const banking = {
       file,
       imageTypes[file.name.split('.').pop()?.toLowerCase() ?? ''] ?? file.type
     ),
-  transcribe: (file: Blob) =>
-    upload(
-      'transcribe',
-      file,
+  transcribe: (file: Blob) => {
+    const rawType =
       file instanceof File
         ? audioTypes[file.name.split('.').pop()?.toLowerCase() ?? ''] ?? file.type
-        : file.type.split(';')[0]
-    ),
+        : file.type.split(';')[0];
+    return upload('transcribe', file, rawType || 'audio/webm');
+  },
 };
