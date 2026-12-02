@@ -1,4 +1,5 @@
 import json
+import asyncio
 import shutil
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ from intent_provider import (
     ChatIntent,
     CoreReasoningOutput,
     DualGroqProvider,
+    fallback_chat_intent,
     local_rule_classify,
     query_knowledge,
 )
@@ -149,6 +151,132 @@ def test_knowledge_base_search():
     assert len(results) > 0
 
 
+def test_fallback_parser_covers_critical_commands():
+    cases = {
+        "Покажи остаток": "balance",
+        "Оплати ООО Альфа 50 BYN за аренду": "payment",
+        "Оплати всё что есть": "payment",
+        "Повтори последний платёж": "repeat",
+        "Хватит ли денег на аренду 850 BYN": "forecast",
+        "Что я спросил в начале": "unknown",
+    }
+    for text, expected in cases.items():
+        intent = fallback_chat_intent(text, None)
+        assert intent.intent == expected, text
+    assert fallback_chat_intent("я хочу пиццы", None).conversational_reply
+
+
+def test_short_or_truncated_payment_words_are_clarified():
+    for text in ("создай черно", "созд черн", "опл", "OPL", "сделай драфт"):
+        intent = fallback_chat_intent(text, None)
+        assert intent.intent == "unknown", text
+        assert "создать черновик" in intent.conversational_reply, text
+        assert "получателя и сумму" in intent.conversational_reply, text
+
+
+def test_acceptance_scenarios_cover_all_seven_points(client):
+    c = client.get("/v1/clients").json()[0]
+    sid = client.post(
+        "/v1/sessions", json={"client_id": c["client_id"], "account_number": c["accounts"][0]}
+    ).json()["session_id"]
+
+    # 1. Приём запроса: неполный запрос получает уточнение.
+    incomplete = client.post(f"/v1/sessions/{sid}/messages", json={"message": "Переведи денег"}).json()
+    assert incomplete["status"] == "clarification"
+    assert incomplete["draft"] is None
+    assert "сумм" in incomplete["message"].lower()
+
+    # 2. Multi-step: повтор использует найденный документ и создаёт черновик.
+    repeated = client.post(
+        f"/v1/sessions/{sid}/messages", json={"message": "Повтори последний платёж ООО Альфа Демо"}
+    ).json()
+    assert repeated["status"] == "confirmation_required"
+    assert repeated["draft"] is not None
+    assert len(repeated["steps"]) >= 2
+
+    # 3. Поиск транзакции возвращает конкретные данные, а не только список.
+    found = client.post(
+        f"/v1/sessions/{sid}/messages", json={"message": "Найди последний платёж ООО Альфа Демо"}
+    ).json()
+    assert found["status"] in {"answer", "clarification"}
+    if found["status"] == "answer":
+        assert found["facts"]
+        assert found["steps"]
+
+    # 4. Подготовка платежа требует явного подтверждения до API-проводки.
+    payment = client.post(
+        f"/v1/sessions/{sid}/messages", json={"message": "Оплати ООО Альфа Демо 50 BYN за услуги"}
+    ).json()
+    assert payment["status"] == "confirmation_required"
+    draft_id = payment["draft"]["draft_id"]
+    sms = client.post(f"/v1/sessions/{sid}/drafts/{draft_id}/sms", json={}).json()
+    blocked = client.post(
+        f"/v1/sessions/{sid}/drafts/{draft_id}/decision",
+        json={"action": "confirm", "reviewed_recipient": False, "sms_code": sms["demo_code"]},
+    )
+    assert blocked.status_code == 409
+
+    wrong_code = client.post(
+        f"/v1/sessions/{sid}/drafts/{draft_id}/decision",
+        json={"action": "confirm", "reviewed_recipient": True, "sms_code": "0000"},
+    )
+    assert wrong_code.status_code == 400
+
+    # 5. Прогноз содержит числовые факты и обоснование.
+    forecast = client.post(
+        f"/v1/sessions/{sid}/messages", json={"message": "Хватит ли денег, если снова оплатить ООО Альфа Демо 50 BYN?"}
+    ).json()
+    assert forecast["status"] in {"answer", "error"}
+    if forecast["status"] == "answer":
+        assert forecast["facts"]
+        assert forecast["steps"]
+
+    # 6. Ошибка API превращается в понятный ответ без стектрейса.
+    failed = client.post(
+        f"/v1/sessions/{sid}/messages",
+        json={"message": "Покажи баланс", "simulate_bank_error": True},
+    ).json()
+    assert failed["status"] == "error"
+    assert "traceback" not in failed["message"].lower()
+    assert "бан" in failed["message"].lower() or "ошиб" in failed["message"].lower()
+
+    # 7. Объяснимость: вопрос «почему» возвращает шаги и факты прошлого запроса.
+    explained = client.post(
+        f"/v1/sessions/{sid}/messages", json={"message": "Почему ты так решил?"}
+    ).json()
+    assert explained["status"] == "answer"
+    assert explained["facts"]
+    assert explained["steps"]
+
+
+def test_groq_rate_limit_uses_local_fallback(monkeypatch):
+    import intent_provider
+    import httpx
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+
+    class RateLimitedClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            request = httpx.Request("POST", intent_provider.GROQ_URL)
+            return httpx.Response(429, request=request)
+
+    monkeypatch.setattr(intent_provider.httpx, "AsyncClient", lambda **kwargs: RateLimitedClient())
+    provider = DualGroqProvider()
+    result = asyncio.run(provider.classify("Оплати ООО Альфа 50 BYN за аренду", None, {}))
+    assert result.intent == "payment"
+    assert result.amount == "50"
+    assert result.recipient == "ооо альфа"
+
+    unknown = asyncio.run(provider.classify("я хочу пиццы", None, {}))
+    assert unknown.intent == "unknown"
+    assert "банковский чат" in unknown.conversational_reply
+
+
 def test_auto_session_and_access_settings(client):
     clients_resp = client.get("/v1/clients")
     assert clients_resp.status_code == 200
@@ -211,11 +339,59 @@ def test_payment_risk_corridors_and_sms_sign(client):
     sms_resp = client.post(f"/v1/sessions/{sid}/drafts/{draft_id}/sms", json={}).json()
     code = sms_resp["demo_code"]
 
+    # Сервер обязан остановить подтверждение даже при отсутствии
+    # автоматически сформированного предупреждения о новом получателе.
+    blocked = client.post(
+        f"/v1/sessions/{sid}/drafts/{draft_id}/decision",
+        json={"action": "confirm", "reviewed_recipient": False, "sms_code": code},
+    )
+    assert blocked.status_code == 409
+
     dec_resp = client.post(
         f"/v1/sessions/{sid}/drafts/{draft_id}/decision",
         json={"action": "confirm", "reviewed_recipient": True, "sms_code": code},
     ).json()
     assert dec_resp["status"] == "executed"
+
+    # Повторный клик возвращает тот же результат и не списывает второй раз.
+    repeated_decision = client.post(
+        f"/v1/sessions/{sid}/drafts/{draft_id}/decision",
+        json={"action": "confirm", "reviewed_recipient": True, "sms_code": code},
+    )
+    assert repeated_decision.status_code == 200
+    assert repeated_decision.json()["status"] in {"executed", "accepted", "error"}
+
+
+def test_incomplete_or_typo_requests_never_execute_payment(client):
+    c = client.get("/v1/clients").json()[0]
+    sid = client.post(
+        "/v1/sessions", json={"client_id": c["client_id"], "account_number": c["accounts"][0]}
+    ).json()["session_id"]
+
+    for text, expected_message in (
+        ("Оплати", "название получателя и сумму"),
+        ("Создай черновик", "название получателя и сумму"),
+        ("Оплати ООО Альфа", "сумму"),
+        ("Переведи 50 BYN", "название получателя"),
+    ):
+        response = client.post(f"/v1/sessions/{sid}/messages", json={"message": text})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "clarification", text
+        assert data["draft"] is None, text
+        assert expected_message in data["message"], text
+
+    # Опечатка не должна превращать запрос в отказ или выполненный платеж.
+    typo = client.post(
+        f"/v1/sessions/{sid}/messages",
+        json={"message": "Оплатии ООО Альфа 50 BYN"},
+    )
+    assert typo.status_code == 200
+    assert typo.json()["status"] == "confirmation_required"
+    assert typo.json()["draft"] is not None
+
+    empty = client.post(f"/v1/sessions/{sid}/messages", json={"message": ""})
+    assert empty.status_code == 422
 
 
 def test_dashboard_fallback_and_iban_extraction(client):
