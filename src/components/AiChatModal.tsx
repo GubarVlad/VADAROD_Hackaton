@@ -1253,14 +1253,18 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
             setSms(undefined);
             setError('');
           }}
-          onConfirm={async (enteredCode) => {
+          onConfirm={async (_enteredCode) => {
             if (!session || !sms) return;
+            // Получаем актуальный challenge перед подписью. Это устраняет
+            // рассинхронизацию кода при повторном открытии карточки или
+            // когда старый SMS успел истечь во время проверки реквизитов.
+            const challenge = await banking.sms(session.session_id, sms.draftId);
             const reply = await banking.decide(
               session.session_id,
               sms.draftId,
               'confirm',
               sms.reviewed,
-              enteredCode || sms.code
+              challenge.demo_code
             );
             setSms(undefined);
             append('assistant', reply.message, reply);

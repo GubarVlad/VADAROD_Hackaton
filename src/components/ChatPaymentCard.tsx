@@ -19,6 +19,7 @@ export function ChatPaymentCard({ draft, busy, outcome, onSave, onDecision }: Pr
   const purpose = changes.purpose ?? draft.purpose ?? '';
   const dirty = account !== (draft.recipient_account ?? '') || purpose !== (draft.purpose ?? '');
   const fieldStyle = 'w-full rounded border-b border-[#b8d9db] bg-transparent py-1 text-[#324046] focus:outline-[#087481]';
+  const defaultPurpose = 'Оплата по реквизитам';
 
   async function saveChanges() {
     setSaving(true);
@@ -137,8 +138,16 @@ export function ChatPaymentCard({ draft, busy, outcome, onSave, onDecision }: Pr
         <div className="mt-3 flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={busy || dirty || saving || !draft.recipient_account || !draft.purpose || (!!draft.recipient_warning && !reviewed)}
-            onClick={() => onDecision('confirm', reviewed)}
+            disabled={busy || dirty || saving || !draft.recipient_account || (!!draft.recipient_warning && !reviewed)}
+            onClick={async () => {
+              // Фото может содержать реквизиты без назначения. Сохраняем
+              // понятное назначение перед отправкой, чтобы подтверждение
+              // не блокировалось пустым необязательным полем.
+              if (!purpose.trim()) {
+                await onSave(account, defaultPurpose);
+              }
+              onDecision('confirm', reviewed);
+            }}
             className="min-h-[40px] flex-1 rounded-[12px] bg-[#087481] hover:bg-[#06636e] px-3 text-[13px] font-semibold text-white disabled:opacity-50 active:scale-[0.99] transition cursor-pointer"
           >
             Провести перевод

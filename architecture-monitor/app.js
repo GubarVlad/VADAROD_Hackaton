@@ -1,5 +1,6 @@
 const apiBase =
-  window.location.port === '18600'
+  window.location.hostname === '127.0.0.1' &&
+  ['18600', '18625'].includes(window.location.port)
     ? ''
     : 'http://127.0.0.1:18600';
 
