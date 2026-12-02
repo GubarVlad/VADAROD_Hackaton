@@ -13,17 +13,35 @@ from uuid import uuid4
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Optional, Literal
 
-from bank import ACCOUNT, AMOUNT, DATE, PURPOSE, RECIPIENT, ROOT, TOKEN, attrs, bank, db, doc_date, minor, money, payload
+from bank import ACCOUNT, AMOUNT, DATE, PURPOSE, RECIPIENT, ROOT, TOKEN, attrs, bank, db, doc_date, minor, money, payload, save
 
 from intent_provider import load_intent_provider
-from safety import HISTORY_DISABLED, HISTORY_UNKNOWN, NEW_RECIPIENT, settings
+from risk_engine import RiskAssessment, assess_risk, match_counterparties, validate_iban, validate_unp
+from safety import BALANCE_DISABLED, DEFAULT_LIMIT, HISTORY_DISABLED, HISTORY_UNKNOWN, NEW_RECIPIENT, PAYMENTS_DISABLED, settings
+from telemetry import emit_event, recent_events, subscribe_events
 from media import router as media_router
 
 FIXTURE_DAY = "01.12.2026"
+
+
+def _load_dotenv():
+    env_path = ROOT / ".env"
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
 
 
 @asynccontextmanager
@@ -49,10 +67,16 @@ async def startup(app):
                 raise ValueError("Groq sandbox requires independent synthetic fixtures")
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, client INTEGER, account TEXT, context TEXT DEFAULT '{}');
+        CREATE TABLE IF NOT EXISTS chat_turns(id INTEGER PRIMARY KEY, session TEXT, question TEXT, answer TEXT);
+        CREATE INDEX IF NOT EXISTS chat_turns_session ON chat_turns(session,id);
+        CREATE TABLE IF NOT EXISTS chat_invoice(session TEXT PRIMARY KEY, requisites TEXT, draft TEXT);
         CREATE TABLE IF NOT EXISTS approvals(public_id TEXT PRIMARY KEY, session TEXT, client INTEGER, document INTEGER,
             snapshot TEXT, decision TEXT, origin_trace TEXT, UNIQUE(client,document));
         CREATE TABLE IF NOT EXISTS payment_settings(client INTEGER,account TEXT,allow_history INTEGER NOT NULL,
-            limit_minor INTEGER NOT NULL CHECK(limit_minor>0),PRIMARY KEY(client,account));
+            limit_minor INTEGER NOT NULL CHECK(limit_minor>0),
+            allow_balance INTEGER NOT NULL DEFAULT 1,
+            allow_payments INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY(client,account));
         CREATE TABLE IF NOT EXISTS draft_safety(draft TEXT PRIMARY KEY REFERENCES approvals(public_id),
             uses_history INTEGER NOT NULL,warning TEXT,reviewed INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS payment_sms(draft TEXT PRIMARY KEY REFERENCES approvals(public_id),
@@ -61,6 +85,13 @@ async def startup(app):
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,session TEXT,trace TEXT,step TEXT,status INTEGER,
              duration_ms INTEGER, recorded_at TEXT DEFAULT CURRENT_TIMESTAMP);
         """)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(payment_settings)").fetchall()}
+        if "allow_balance" not in cols:
+            conn.execute("ALTER TABLE payment_settings ADD COLUMN allow_balance INTEGER NOT NULL DEFAULT 1")
+        if "metadata" not in {r[1] for r in conn.execute("PRAGMA table_info(chat_invoice)")}:
+            conn.execute("ALTER TABLE chat_invoice ADD COLUMN metadata TEXT DEFAULT '{}'")
+        if "allow_payments" not in cols:
+            conn.execute("ALTER TABLE payment_settings ADD COLUMN allow_payments INTEGER NOT NULL DEFAULT 1")
     with connect(f"file:{ROOT / 'knowledge.sqlite'}?mode=ro",uri=True) as conn:
         app.state.catalog = dict(conn.execute("SELECT id,title FROM operations"))
     app.state.intent_provider = provider
@@ -77,6 +108,21 @@ app.include_router(media_router)
 @app.get("/preview", include_in_schema=False)
 def preview():
     return FileResponse(ROOT / "preview.html", media_type="text/html")
+
+
+@app.get("/v1/telemetry/events")
+def telemetry_events():
+    return recent_events()
+
+
+@app.get("/v1/telemetry/stream")
+async def telemetry_stream():
+    return StreamingResponse(subscribe_events(), media_type="text/event-stream")
+
+
+MONITOR_DIR = ROOT.parent / "architecture-monitor"
+if MONITOR_DIR.exists():
+    app.mount("/monitor", StaticFiles(directory=str(MONITOR_DIR), html=True), name="monitor")
 
 
 class SessionIn(BaseModel):
@@ -101,8 +147,10 @@ class SmsChallenge(BaseModel):
 
 
 class SafetySettings(BaseModel):
-    allow_history: bool
-    limit_minor: int = Field(ge=1,le=100000000000)
+    allow_history: bool = True
+    allow_balance: bool = True
+    allow_payments: bool = True
+    limit_minor: int = Field(default=DEFAULT_LIMIT, ge=1, le=100000000000)
 
 
 class Option(BaseModel):
@@ -117,6 +165,9 @@ class DocumentView(BaseModel):
     amount: Optional[str] = None
     purpose: Optional[str] = None
     account_number: Optional[str] = None
+    photo_details: dict = Field(default_factory=dict)
+    recipient_unp: Optional[str] = None
+    recipient_bic: Optional[str] = None
     recipient_account: Optional[str] = None
     currency: Literal["BYN"]
     bank_status: str
@@ -125,6 +176,7 @@ class DocumentView(BaseModel):
 class DraftView(DocumentView):
     draft_id: str
     recipient_warning: Optional[str] = None
+    known_accounts: list[dict] = Field(default_factory=list)
 
 
 class Reply(BaseModel):
@@ -136,6 +188,7 @@ class Reply(BaseModel):
     steps: list[str] = Field(default_factory=list)
     draft: Optional[DraftView] = None
     options: list[Option] = Field(default_factory=list)
+    risk_assessment: Optional[RiskAssessment] = None
 
 
 @app.get("/health")
@@ -149,6 +202,35 @@ def clients(request: Request):
         return [{"client_id":r[0],"name":json.loads(r[1])["name"],
                  "accounts":[x[0] for x in conn.execute("SELECT number FROM accounts WHERE client=? ORDER BY number",(r[0],))]}
                 for r in conn.execute("SELECT id,payload FROM clients ORDER BY id")]
+
+
+@app.get("/v1/sessions")
+def list_sessions(request: Request, client_id: Optional[int] = None):
+    with db(request) as conn:
+        query_sql = """
+            SELECT s.id, s.client, s.account,
+                   (SELECT q.question FROM chat_turns q WHERE q.session = s.id ORDER BY q.id LIMIT 1) AS first_question,
+                   (SELECT count(*) FROM chat_turns q WHERE q.session = s.id) AS turns_count,
+                   (SELECT max(q.id) FROM chat_turns q WHERE q.session = s.id) AS last_turn_id
+            FROM sessions s
+            WHERE EXISTS (SELECT 1 FROM chat_turns q WHERE q.session = s.id)
+        """
+        params: list = []
+        if client_id is not None:
+            query_sql += " AND s.client = ?"
+            params.append(client_id)
+        query_sql += " ORDER BY last_turn_id DESC LIMIT 30"
+        rows = conn.execute(query_sql, params).fetchall()
+        return [
+            {
+                "session_id": r["id"],
+                "client_id": r["client"],
+                "account_number": r["account"],
+                "title": (r["first_question"] or "Чат")[:60],
+                "turns_count": r["turns_count"],
+            }
+            for r in rows
+        ]
 
 
 @app.post("/v1/sessions", status_code=201)
@@ -181,18 +263,36 @@ def current_settings(request, ctx):
 
 @app.get("/v1/sessions/{ident}/settings", response_model=SafetySettings)
 def get_settings(request: Request, ident: str):
-    allowed, limit = current_settings(request,session(request,ident))
-    return SafetySettings(allow_history=allowed,limit_minor=limit)
+    allowed_hist, limit, allowed_bal, allowed_pay = current_settings(request, session(request, ident))
+    return SafetySettings(
+        allow_history=allowed_hist,
+        allow_balance=allowed_bal,
+        allow_payments=allowed_pay,
+        limit_minor=limit,
+    )
 
 
 @app.post("/v1/sessions/{ident}/settings", response_model=SafetySettings)
 def update_settings(request: Request, ident: str, body: SafetySettings):
-    ctx = session(request,ident)
+    ctx = session(request, ident)
     with db(request) as conn:
-        conn.execute("""INSERT INTO payment_settings VALUES(?,?,?,?)
-                        ON CONFLICT(client,account) DO UPDATE SET allow_history=excluded.allow_history,
-                        limit_minor=excluded.limit_minor""",
-                     (ctx["client"],ctx["account"],body.allow_history,body.limit_minor))
+        conn.execute(
+            """INSERT INTO payment_settings(client,account,allow_history,limit_minor,allow_balance,allow_payments)
+               VALUES(?,?,?,?,?,?)
+               ON CONFLICT(client,account) DO UPDATE SET
+               allow_history=excluded.allow_history,
+               limit_minor=excluded.limit_minor,
+               allow_balance=excluded.allow_balance,
+               allow_payments=excluded.allow_payments""",
+            (
+                ctx["client"],
+                ctx["account"],
+                int(body.allow_history),
+                body.limit_minor,
+                int(body.allow_balance),
+                int(body.allow_payments),
+            ),
+        )
         if not body.allow_history:
             conn.execute("UPDATE sessions SET context='{}' WHERE client=? AND account=?",
                          (ctx["client"],ctx["account"]))
@@ -200,10 +300,19 @@ def update_settings(request: Request, ident: str, body: SafetySettings):
     return body
 
 
-def log(request, ident, trace, step, status, duration=0):
+def log(request, ident, trace, step, status, duration=0, detail=None, risk_level=None):
     with db(request) as conn:
         conn.execute("INSERT INTO audit(session,trace,step,status,duration_ms) VALUES(?,?,?,?,?)",
                      (ident,trace,step,status,duration))
+    emit_event(
+        session_id=ident,
+        trace_id=trace,
+        step=step,
+        status=status,
+        duration_ms=duration,
+        detail=detail,
+        risk_level=risk_level,
+    )
 
 
 @app.get("/v1/sessions/{ident}/audit")
@@ -251,6 +360,8 @@ def view(doc):
     values = attrs(doc)
     return {"document_id":doc["id"],"date":doc_date(values),"recipient":values.get(RECIPIENT),
             "amount":values.get(AMOUNT),"purpose":values.get(PURPOSE),"account_number":values.get(ACCOUNT),
+            "photo_details":json.loads(values.get("PHOTO_DETAILS") or "{}"),"recipient_unp":values.get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"),
+            "recipient_bic":values.get("COMMON_COLUMNS_CONTRAGENT_BANK_BIC"),
             "recipient_account":values.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT"),
             "currency":"BYN","bank_status":doc["status"]["name"]}
 
@@ -267,17 +378,87 @@ def finish(request, ctx, reply, pending=None, remember=True):
 
 def explicit_amount(text, proposed):
     normalized = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))", "",text).replace(",",".")
-    amount = proposed.replace(" ","").replace(",",".")
+    cleaned_prop = re.sub(r"\s*(?:byn|руб(?:лей|ля|ль)?|р\.?)\s*$", "", str(proposed or ""), flags=re.I)
+    amount = cleaned_prop.replace(" ","").replace(",",".")
     if re.fullmatch(r"\d+(?:\.\d+)?",amount) and re.search(
             r"(?<![\d.])"+re.escape(amount)+r"(?![\d.])",normalized):
         return amount
-    values = re.findall(r"(?<![\d.\-−])(\d+(?:\.\d+)?)\s*(?:byn|руб(?:лей|ля)?)(?!\w)",normalized,re.I)
+    values = re.findall(r"(?<![\d.\-−])(\d+(?:\.\d+)?)\s*(?:byn|руб(?:лей|ля|ль)?|р\b)(?!\w)",normalized,re.I)
     return values[0] if len(values)==1 else ""
+
+
+class DraftEdit(BaseModel):
+    recipient_account: str = Field(min_length=1,max_length=64)
+    purpose: str = Field(min_length=1,max_length=250)
+    previous_account: str
+    previous_purpose: str
+
+
+@app.post("/v1/sessions/{ident}/drafts/{draft_id}/edit", response_model=DraftView)
+def edit_draft(request: Request, ident: str, draft_id: str, body: DraftEdit):
+    ctx = session(request,ident)
+    account = "".join(body.recipient_account.split()).upper()
+    purpose = body.purpose.strip()
+    if not purpose:
+        raise HTTPException(422,"Укажите белорусский счёт из 28 символов и назначение платежа.")
+    with db(request) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM approvals WHERE public_id=? AND session=? AND client=?",
+                           (draft_id,ident,ctx["client"])).fetchone()
+        if not row:
+            raise HTTPException(404,"Откройте черновик заново.")
+        doc = payload(conn,"documents",ctx["client"],row["document"])
+        old = view(doc)
+        if doc["status"]["name"] != "Черновик" or row["decision"] == "cancel" or old["account_number"] != ctx["account"]:
+            raise HTTPException(409,"Документ недоступен для изменения.")
+        if (old["recipient_account"] or "",old["purpose"] or "") != (body.previous_account,body.previous_purpose):
+            raise HTTPException(409,"Черновик уже изменился. Откройте его заново.")
+        values = attrs(doc)
+        details = old["photo_details"]
+        if details.get("route") in {"RU","IBAN"}:
+            if account!=details["account"]:
+                raise HTTPException(422,"Для смены зарубежного счёта загрузите новые реквизиты.")
+        elif not re.fullmatch(r"BY[0-9]{2}[A-Z0-9]{24}",account):
+            raise HTTPException(422,"Введите полный белорусский IBAN из 28 символов.")
+        if old["recipient_account"] != account:
+            values.pop("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER",None)
+            values.pop("COMMON_COLUMNS_CONTRAGENT_BANK_BIC",None)
+        values.update({"COMMON_COLUMNS_CONTRAGENT_ACCOUNT":account,PURPOSE:purpose})
+        doc["attributes"] = [{"enumName":k,"value":v} for k,v in values.items()]
+        save(conn,ctx["client"],doc)
+        warning = "Проверьте счёт получателя и назначение перед переводом."
+        conn.execute("UPDATE approvals SET snapshot=?,decision=NULL WHERE public_id=?",(json.dumps(doc["attributes"]),draft_id))
+        conn.execute("UPDATE draft_safety SET warning=?,reviewed=0 WHERE draft=?",(warning,draft_id))
+        conn.execute("DELETE FROM payment_sms WHERE draft=?",(draft_id,))
+    return DraftView(**view(doc),draft_id=draft_id,recipient_warning=warning)
+
+
+@app.get("/v1/sessions/{ident}/history")
+def conversation_history(request: Request, ident: str):
+    ctx = session(request,ident)
+    with db(request) as conn:
+        turns = conn.execute("SELECT question,answer FROM chat_turns WHERE session=? ORDER BY id",(ident,))
+        return {"session":{"session_id":ident,"client_id":ctx["client"],"account_number":ctx["account"]},
+                "turns":[dict(turn) for turn in turns]}
 
 
 @app.post("/v1/sessions/{ident}/messages", response_model=Reply)
 async def chat(request: Request, ident: str, body: ChatIn):
     ctx = session(request,ident)
+    with db(request) as conn:
+        turns = conn.execute("SELECT question,answer FROM chat_turns WHERE session=? ORDER BY id DESC LIMIT 12",(ident,)).fetchall()
+        invoice = conn.execute("SELECT requisites,draft,metadata FROM chat_invoice WHERE session=?",(ident,)).fetchone()
+    result = await handle_message(request,ident,body,ctx,turns,invoice)
+    with db(request) as conn:
+        conn.execute("INSERT INTO chat_turns(session,question,answer) VALUES(?,?,?)",(ident,body.message,result.message))
+        if invoice and result.draft and invoice["requisites"] in (request.state.resolved_message or body.message):
+            conn.execute("UPDATE chat_invoice SET draft=? WHERE session=? AND requisites=?",
+                         (result.draft.draft_id,ident,invoice["requisites"]))
+    return result
+
+
+async def handle_message(request,ident,body,ctx,turns,invoice):
+    request.state.resolved_message = None
     context = json.loads(ctx["context"])
     pending = context.get("pending") or {}
     trace = str(uuid4())
@@ -285,6 +466,48 @@ async def chat(request: Request, ident: str, body: ChatIn):
     lower = text.casefold().replace("ё","е")
     def reply(status,message,**kwargs):
         return Reply(status=status,message=message,trace_id=trace,**kwargs)
+    if (re.search(r"в (?:самом )?начале|перв(?:ое|ым|ый|ая) (?:сообщени|вопрос|просьб)|с чего",lower)
+            and re.search(r"что|како|напомни|повтори|покажи|с чего",lower)):
+        with db(request) as conn:
+            first = conn.execute("SELECT question FROM chat_turns WHERE session=? ORDER BY id LIMIT 1",(ident,)).fetchone()
+        return reply("answer",f"В начале вы написали: «{first[0]}»." if first else "Это ваше первое сообщение в этом чате.")
+    if re.fullmatch(r"(?:напомни[, ]+)?что я (?:тебя |тебе |вам |вас )?(?:попросил[аи]?|написал[аи]?|сказал[аи]?|спросил[аи]?)(?: в (?:прошлом|предыдущем|последнем) сообщении)?[?.! ]*",lower):
+        if not turns:
+            return reply("answer","Это ваше первое сообщение в этом чате.")
+        previous = turns[0]["question"]
+        answer = f"Вы написали: «{previous}»."
+        if re.fullmatch(r"\d+(?:[.,]\d+)?",previous) and len(turns)>1:
+            answer += f" Перед этим вы написали: «{turns[1]['question']}»."
+        return reply("answer",answer)
+    refers_to_invoice = re.fullmatch(
+        r"(?:пожалуйста[, ]+)?(?:оплати(?:те)?|оплатить|подготовь(?:те)?|создай(?:те)? черновик)"
+        r"(?: (?:его|это|её|ее|этот сч[её]т|сч[её]т|по (?:этому |этим )?(?:фото|счету|реквизитам)|по нему))?[.! ]*",lower)
+    preview = re.fullmatch(r"(?:покажи|укажи|посмотри|открой)\s+(?:мне\s+)?(?:черновик|реквизиты)(?: по фото)?[.!? ]*|(?:то |это )?фото[, ]+которое я (?:при|по)слал[аи]?[.!? ]*",lower)
+    if preview and invoice and not invoice["draft"]:
+        return reply("answer","С фото распознано: " + re.sub(r"^Оплати\s+", "", invoice["requisites"]) +
+                     ". Черновик ещё не создан.",options=[{"label":"Создать черновик","value":"Создай черновик"}])
+    supplied_amount = re.fullmatch(r"(\d+(?:[.,]\d{1,2})?)(?:\s*(?:byn|(?:белорусских\s+)?руб(?:лей|ля|ль|\.)?(?:\s+белорусских)?))?[.! ]*",lower)
+    continuation = (supplied_amount and pending.get("intent")=="payment" and not pending.get("amount")
+                    and pending.get("request_text") and (not pending.get("invoice") or
+                    (invoice and invoice["requisites"]==pending["invoice"])))
+    if continuation:
+        text = "Создай черновик. " + pending["request_text"] + ", " + supplied_amount[1] + " BYN"
+        request.state.resolved_message = text
+        lower = text.casefold().replace("ё","е")
+    exact_photo = invoice and invoice["requisites"] and text in (invoice["requisites"], "Создай черновик перевода. "+invoice["requisites"])
+    if (refers_to_invoice or preview or exact_photo) and invoice and invoice["requisites"]:
+        if invoice["draft"]:
+            with db(request) as conn:
+                saved = conn.execute("SELECT document,decision,warning FROM approvals JOIN draft_safety ON draft=public_id WHERE public_id=? AND approvals.session=?",
+                                     (invoice["draft"],ident)).fetchone()
+                if saved:
+                    doc = payload(conn,"documents",ctx["client"],saved["document"])
+                    if saved["decision"] or doc["status"]["name"]!="Черновик":
+                        return reply("answer",f"По этому фото уже оформлен документ №{doc['id']}. Проверьте его статус в документах.")
+                    return reply("confirmation_required","Вот сохранённый черновик по этому фото.",draft=DraftView(**view(doc),draft_id=invoice["draft"],recipient_warning=saved["warning"]))
+        text = "Создай черновик перевода. " + invoice["requisites"]
+        request.state.resolved_message = text
+        lower = text.casefold().replace("ё","е")
     if re.search(r"почему|объясни|откуда (?:эти|взял|сумма|цифр)",lower):
         last = context.get("last")
         if last:
@@ -293,29 +516,106 @@ async def chat(request: Request, ident: str, body: ChatIn):
         return reply("clarification","Сначала выполните запрос, чтобы я мог объяснить результат.")
     if lower in {"да","нет","подтверждаю","согласен","согласна"}:
         return reply("answer","Для подтверждения или отмены используйте кнопку под конкретным черновиком.")
+    latest = re.fullmatch(r"(?:оплати|проведи|повтори|открой|покажи|отредактируй|исправь)\s+(?:мой\s+)?последн[а-я]*\s+(черновик|платеж)[.!? ]*",lower)
+    if latest and not current_settings(request,ctx)[0]:
+        return finish(request,ctx,reply("error",HISTORY_DISABLED))
+    if latest and latest[1]=="черновик":
+        with db(request) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("SELECT d.payload,a.public_id FROM documents d LEFT JOIN approvals a ON a.client=d.client AND a.document=d.id WHERE d.client=? AND coalesce(a.decision,'')!='cancel'",(ctx["client"],))
+            candidates = [(json.loads(raw),key) for raw,key in rows]
+            candidates = [(d,k) for d,k in candidates if d.get("docType")=="PAYDOCBY" and d["status"]["name"]=="Черновик" and attrs(d).get(ACCOUNT)==ctx["account"]]
+            if candidates:
+                doc,key = max(candidates,key=lambda pair:(doc_date(attrs(pair[0])),pair[0]["id"]))
+                if not key:
+                    key = str(uuid4())
+                    conn.execute("INSERT INTO approvals VALUES(?,?,?,?,?,NULL,?)",(key,ident,ctx["client"],doc["id"],json.dumps(doc["attributes"]),trace))
+                    conn.execute("INSERT INTO draft_safety(draft,uses_history,warning) VALUES(?,1,?)",(key,NEW_RECIPIENT))
+                else:
+                    conn.execute("DELETE FROM payment_sms WHERE draft=? AND EXISTS(SELECT 1 FROM approvals WHERE public_id=? AND session!=?)",(key,key,ident))
+                    conn.execute("UPDATE approvals SET session=? WHERE public_id=?",(ident,key))
+                warning = conn.execute("SELECT warning FROM draft_safety WHERE draft=?",(key,)).fetchone()[0]
+                return reply("confirmation_required","Открыт последний сохранённый черновик.",draft=DraftView(**view(doc),draft_id=key,recipient_warning=warning))
+        return reply("answer","Для выбранного счёта сохранённых черновиков нет.")
     provider = request.app.state.intent_provider
+    emit_event(session_id=ident, trace_id=trace, step="user_message", status=200, detail=f"Запрос: «{text[:80]}»")
+    allowed_hist, limit_minor, allowed_bal, allowed_pay = current_settings(request, ctx)
+    emit_event(
+        session_id=ident,
+        trace_id=trace,
+        step="guardrails_check",
+        status=200,
+        detail=f"Баланс: {'вкл' if allowed_bal else 'выкл'}, История: {'вкл' if allowed_hist else 'выкл'}, Платежи: {'вкл' if allowed_pay else 'выкл'}, Лимит: {money(limit_minor)} BYN",
+    )
+    permissions_info = {
+        "allow_balance": allowed_bal,
+        "allow_history": allowed_hist,
+        "allow_payments": allowed_pay,
+        "limit_byn": money(limit_minor),
+    }
+    db_context: dict = {"account_number": ctx["account"]}
+    with db(request) as conn:
+        if allowed_bal:
+            bal_row = conn.execute("SELECT balance FROM accounts WHERE client=? AND number=?", (ctx["client"], ctx["account"])).fetchone()
+            if bal_row:
+                db_context["balance_byn"] = money(bal_row[0])
+        cp_rows = conn.execute("SELECT payload FROM counterparties WHERE client=? LIMIT 15", (ctx["client"],)).fetchall()
+        db_context["counterparties"] = [json.loads(r[0]).get("name") for r in cp_rows if json.loads(r[0]).get("name")]
+        if allowed_hist:
+            doc_rows = conn.execute("SELECT payload FROM documents WHERE client=? ORDER BY id DESC LIMIT 10", (ctx["client"],)).fetchall()
+            recent_exec = []
+            for (raw,) in doc_rows:
+                d = json.loads(raw)
+                if d.get("status", {}).get("name") == "Исполнен":
+                    v = view(d)
+                    recent_exec.append({"recipient": v["recipient"], "amount": v["amount"], "purpose": v["purpose"], "date": v["date"]})
+                    if len(recent_exec) >= 3:
+                        break
+            db_context["recent_payments"] = recent_exec
+        last_draft = (context.get("last") or {}).get("draft")
+        if last_draft:
+            db_context["last_draft"] = {"recipient": last_draft.get("recipient"), "amount": last_draft.get("amount"), "account": last_draft.get("recipient_account")}
     try:
         start = time.monotonic()
-        parsed = await provider.classify(text,pending.get("intent"),request.app.state.catalog)
-        intent = parsed.model_dump()
-        log(request,ident,trace,provider.audit_step,200,int((time.monotonic()-start)*1000))
-    except (httpx.HTTPError,ValueError,KeyError):
-        log(request,ident,trace,provider.audit_step,503)
-        return finish(request,ctx,reply("error","Модель недоступна. Проверьте настройки провайдера и повторите запрос."),pending)
+        history = []
+        for question,answer in reversed(turns):
+            history.extend([{"role":"user","content":question},{"role":"assistant","content":answer}])
+        if invoice:
+            history.append({"role":"user","content":"Ранее приложенное фото, извлечённые данные: "+invoice["requisites"]})
+        if text.casefold().startswith("создай черновик перевода.") or continuation:
+            intent = dict(intent="payment",recipient="",amount="",date_from="",date_to="",purpose="")
+        else:
+            parsed = await provider.classify(text,pending.get("intent"),request.app.state.catalog,history,permissions=permissions_info,db_context=db_context)
+            intent = parsed.model_dump()
+        emit_event(session_id=ident, trace_id=trace, step="knowledge_lookup", status=200, detail="Сверка с базой знаний и каталогом операций")
+        log(request,ident,trace,provider.audit_step,200,int((time.monotonic()-start)*1000), detail=f"Интент: {intent['intent']} | Получатель: {intent.get('recipient') or '—'} | Сумма: {intent.get('amount') or '—'}")
+    except (httpx.HTTPError,ValueError,KeyError) as error:
+        status = error.response.status_code if isinstance(error,httpx.HTTPStatusError) else 503
+        log(request,ident,trace,provider.audit_step,status)
+        if re.fullmatch(r"(?:я )?хочу пицц[уы][.! ]*",lower):
+            return reply("answer","Заказать пиццу через банковский чат не получится. Могу показать остаток на счёте.",facts={"suggest_actions":True})
+        message = {429:"Groq временно ограничил число запросов. Попробуйте позже.",
+                   401:"Groq отклонил ключ доступа.",403:"Groq отклонил доступ к модели."}.get(status,"Не удалось получить ответ модели. Повторите запрос.")
+        return finish(request,ctx,reply("error",message),pending)
     operation = intent["intent"]
+    if latest and latest[1]=="платеж":
+        operation = "search" if lower.startswith(("покажи","открой")) else "repeat"
+        intent.update(recipient="",date_from="",date_to="")
+        pending = {}
     selected_id = int(text) if text.isdecimal() and len(text) <= 16 and int(text) in pending.get("options", []) else None
     if selected_id is not None:
         operation = pending["intent"]
+    if operation == "unknown" and intent.get("conversational_reply","").strip():
+        return finish(request,ctx,reply("answer",intent["conversational_reply"].strip(),
+                      facts={"suggest_actions":True}),pending,remember=False)
     forecast_only = re.search(r"\bесли\b|хватит|только посчитай|прикин|не (?:оформляй|плати|создавай)",lower)
     if forecast_only or ("сколько останется" in lower and not re.search(r"повтори|подготовь",lower)):
         operation = "forecast"
-    if re.search(r"повтори(?:те)?|такой же плат[её]ж",lower) and not forecast_only:
+    if re.search(r"повтори(?:те)?|такой же плат[её]ж|выполн\w*\s+(?:занов|заног|ещ[её]\s+раз)|продублир",lower) and not forecast_only:
         operation = "repeat"
-    action_words = re.search(r"повтори|подготовь|оформи|оплати|заплати|переведи|перечисли|создай|сделай",lower)
-    if re.search(r"переведи|перечисли|заплати|оплати",lower) and operation in ("unknown","search") and not forecast_only:
+    action_words = re.search(r"повтори|подготовь|оформи|оплати|заплати|переведи|перечисли|проведи|создай|сделай|выполни|продублируй|отправ\w*|скин\w*|перекин\w*|закин\w*",lower)
+    if re.search(r"переведи|перечисли|заплати|оплати|отправ\w*|скин\w*|перекин\w*|закин\w*",lower) and operation in ("unknown","search") and not forecast_only:
         operation = "payment"
-    if operation in ("repeat","payment") and not action_words and pending.get("intent") != operation:
-        operation = "search"
     if operation in ("repeat","payment","forecast") and re.search(r"(?:^|\s)[−-]\s*\d",text):
         return finish(request,ctx,reply("clarification","Укажите положительную сумму в BYN.",steps=["Проверка суммы: отрицательное значение"]),
                       {"intent":operation})
@@ -324,28 +624,57 @@ async def chat(request: Request, ident: str, body: ChatIn):
         return await api(request,ctx,trace,method,path,step=step,failure=body.simulate_bank_error,**kwargs)
     try:
         if operation == "balance":
-            bal = await call("GET",f"/accounts/{ctx['account']}/balance","get_balance")
-            return finish(request,ctx,reply("answer",f"На выбранном счёте доступно {bal['balance']} BYN.",
-                                            facts=bal,steps=["Получен актуальный баланс из API"]))
-        if operation not in {"repeat","search","forecast","payment"}:
-            if hasattr(provider, "chat_reply"):
-                with db(request) as conn:
-                    bal_row = conn.execute("SELECT balance FROM accounts WHERE client=? AND number=?", (ctx["client"], ctx["account"])).fetchone()
-                    client_obj = payload(conn, "clients", ctx["client"])
-                    docs_rows = [json.loads(r[0]) for r in conn.execute("SELECT payload FROM documents WHERE client=?", (ctx["client"],))]
-                bal_str = money(bal_row[0]) if bal_row else "0.00"
-                ctx_summary = (
-                    f"Клиент: {client_obj.get('name')}, УНП: {client_obj.get('unp')}, "
-                    f"Счёт: {ctx['account']}, Баланс: {bal_str} BYN, "
-                    f"Всего документов в истории: {len(docs_rows)}."
+            if not allowed_bal:
+                log(request, ident, trace, "balance_access_denied", 403)
+                return finish(
+                    request,
+                    ctx,
+                    reply(
+                        "error",
+                        BALANCE_DISABLED,
+                        steps=["Проверка прав: доступ к балансу отключён"],
+                        risk_assessment=RiskAssessment(level="RED", warnings=[BALANCE_DISABLED], block_reason=BALANCE_DISABLED),
+                    ),
                 )
-                llm_answer = await provider.chat_reply(text, ctx_summary)
-                if llm_answer:
-                    return finish(request, ctx, reply("answer", llm_answer, steps=["Сформирован ответ локальной LLM с учётом данных счёта"]))
-            return finish(request,ctx,reply("answer","Могу показать баланс, найти платёж, рассчитать остаток или подготовить повтор."))
+            bal = await call("GET", f"/accounts/{ctx['account']}/balance", "get_balance")
+            core = await provider.reason(
+                operation="balance",
+                user_text=text,
+                facts=bal,
+                risk_level="GREEN",
+                warnings=[],
+                default_message=f"На выбранном счёте доступно {bal['balance']} BYN.",
+                default_steps=["Проверены права доступа ИИ", "Получен актуальный баланс из API банка"],
+            )
+            log(request, ident, trace, "core_ai_reason", 200)
+            return finish(
+                request,
+                ctx,
+                reply(
+                    "answer",
+                    core.ui_message,
+                    facts=bal,
+                    steps=core.steps,
+                    risk_assessment=RiskAssessment(level="GREEN", warnings=[]),
+                ),
+            )
+        if operation not in {"repeat","search","forecast","payment"}:
+            return finish(request,ctx,reply("answer","Могу показать баланс, найти платёж, рассчитать остаток или подготовить повтор.",facts={"suggest_actions":True}))
+        if operation in {"payment", "repeat"} and not allowed_pay:
+            log(request, ident, trace, "payments_access_denied", 403)
+            return finish(
+                request,
+                ctx,
+                reply(
+                    "error",
+                    PAYMENTS_DISABLED,
+                    steps=["Проверка прав: подготовка платежей отключена"],
+                    risk_assessment=RiskAssessment(level="RED", warnings=[PAYMENTS_DISABLED], block_reason=PAYMENTS_DISABLED),
+                ),
+            )
         query = intent["recipient"] or pending.get("recipient","")
         # A document selection is accepted only from candidates saved for this session.
-        params = {"docType":"PAYDOCBY","limit":100}
+        params = {"docType":"PAYDOCBY","limit":100,"accountNumber":ctx["account"],"statusId":17041}
         dates = {"dateFrom":intent["date_from"],"dateTo":intent["date_to"]}
         if "ноябр" in lower:
             dates = {"dateFrom":"2026-11-01","dateTo":"2026-11-30"}
@@ -353,21 +682,18 @@ async def chat(request: Request, ident: str, body: ChatIn):
             if re.fullmatch(r"\d{4}-\d\d-\d\d",v):
                 params[k]=v
         steps = []
-        allowed, _ = current_settings(request,ctx)
-        named = explicit_amount(text,intent["amount"])
-        async def make_draft(fields, steps, source=None, warning=None):
+        allowed = allowed_hist
+        if invoice and invoice["requisites"] and invoice["requisites"] in text:
+            named = explicit_amount(text.partition("назначение:")[0], "")
+        else:
+            named = explicit_amount(text,intent["amount"])
+        async def make_draft(fields, steps, source=None, warning=None, contact=None, risk: Optional[RiskAssessment]=None, known_accounts: Optional[list[dict]]=None):
             amount = minor(fields[AMOUNT])
-            allowed_now, limit = current_settings(request,ctx)
+            allowed_now, limit, _, allowed_pay_now = current_settings(request,ctx)
+            if not allowed_pay_now:
+                raise BankFailure(403, PAYMENTS_DISABLED)
             if source and not allowed_now:
                 raise BankFailure(403,HISTORY_DISABLED)
-            if amount > limit:
-                log(request,ident,trace,"payment_limit",409)
-                return finish(request,ctx,reply("error",f"Платёж {money(amount)} BYN превышает лимит {money(limit)} BYN.",
-                              facts={"payment_limit":money(limit)},steps=steps+["Проверен лимит до создания черновика"]))
-            bal = await call("GET",f"/accounts/{ctx['account']}/balance","get_balance")
-            if amount > int(100 * Decimal(bal["balance"])):
-                return finish(request,ctx,reply("error",f"Для платежа нужно {money(amount)} BYN, доступно {bal['balance']} BYN.",
-                                                facts={"balance":bal["balance"]},steps=steps+["Проверен баланс"]))
             public_id = str(uuid4())
             doc = await call("POST",prefix+"/documents","create_draft",key=public_id,json={"docType":"PAYDOCBY"})
             attributes = [{"enumName":key,"value":value} for key,value in fields.items()]
@@ -377,52 +703,189 @@ async def chat(request: Request, ident: str, body: ChatIn):
                              (public_id,ident,ctx["client"],doc["id"],json.dumps(doc["attributes"]),trace))
                 conn.execute("INSERT INTO draft_safety(draft,uses_history,warning) VALUES(?,?,?)",
                              (public_id,bool(source),warning))
-            facts = {"balance":bal["balance"]}
+                if contact:
+                    conn.execute("INSERT OR IGNORE INTO counterparties(client,id,payload) VALUES(?,?,?)",
+                                 (ctx["client"],contact["counterparty_id"],json.dumps(contact,ensure_ascii=False)))
+            facts = {"draft": view(doc)}
             if source:
                 facts["source_document"] = source
-            return finish(request,ctx,reply("confirmation_required","Черновик готов. Проверьте сумму, получателя и назначение.",
-                          draft={"draft_id":public_id,"recipient_warning":warning,**view(doc)},facts=facts,
-                          steps=steps+["Проверены лимит и остаток","Создан и заполнен черновик"]))
+            risk_obj = risk or RiskAssessment(level="YELLOW" if warning else "GREEN", warnings=[warning] if warning else [])
+            core = await provider.reason(
+                operation=operation,
+                user_text=text,
+                facts=facts,
+                risk_level=risk_obj.level,
+                warnings=risk_obj.warnings,
+                default_message="Черновик сохранён в документах. Деньги остаются на счёте.",
+                default_steps=steps + [f"Скоринг риска: {risk_obj.level}", "Черновик сохранён без списания"],
+            )
+            log(request, ident, trace, "core_ai_reason", 200)
+            return finish(request,ctx,reply("confirmation_required",core.ui_message,
+                          draft={"draft_id":public_id,"recipient_warning":warning,"known_accounts":known_accounts or [],**view(doc)},facts=facts,
+                          steps=core.steps, risk_assessment=risk_obj))
 
         if operation == "payment":
             cps = await call("GET",prefix+"/counterparties","get_counterparties")
-            matches = [c for c in cps if contains(text,c["name"]) or c["unp"] in text]
-            if not matches and pending.get("intent")=="payment" and not action_words:
-                matches = [c for c in cps if c["counterparty_id"] == pending.get("counterparty")]
+            history_docs = []
+            if allowed:
+                offset = 0
+                while True:
+                    batch = await call("GET",prefix+"/documents","check_recipient_history",
+                                       params={"statusId":17041,"accountNumber":ctx["account"],"limit":100,"offset":offset})
+                    history_docs.extend(batch)
+                    if len(batch) < 100:
+                        break
+                    offset += len(batch)
+            seen_cp_keys = {(c.get("name","").casefold(), re.sub(r"\s+", "", c.get("account") or "").upper()) for c in cps}
+            combined_cps = list(cps)
+            for doc in history_docs:
+                values = attrs(doc)
+                h_name = (values.get(RECIPIENT) or "").strip()
+                h_acc = re.sub(r"\s+", "", (values.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT") or "")).upper()
+                h_unp = (values.get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER") or "").strip()
+                h_bic = (values.get("COMMON_COLUMNS_CONTRAGENT_BANK_BIC") or "").strip()
+                h_purpose = (values.get(PURPOSE) or "").strip()
+                if h_name and (h_name.casefold(), h_acc) not in seen_cp_keys:
+                    seen_cp_keys.add((h_name.casefold(), h_acc))
+                    combined_cps.append({
+                        "counterparty_id": f"HIST-{doc['id']}",
+                        "name": h_name,
+                        "unp": h_unp,
+                        "account": h_acc,
+                        "bic": h_bic,
+                        "last_purpose": h_purpose,
+                        "from_history": True,
+                    })
+
+            unps = set(re.findall(r"\bУНП\s*[:№]?\s*(\d{9})\b",text,re.I))
+            ibans = set(re.findall(r"\bBY\d{2}[A-Z0-9]{24}\b",text.upper()))
+            search_query = query or text
+            matches, match_type = match_counterparties(search_query, combined_cps, unps=unps, ibans=ibans)
+            emit_event(session_id=ident, trace_id=trace, step="validate_entities", status=200, detail=f"Поиск получателя ({match_type}): найдено {len(matches)}")
+            if not matches and not (unps or ibans) and pending.get("intent")=="payment" and not action_words:
+                matches = [c for c in combined_cps if c["counterparty_id"] == pending.get("counterparty")]
+                if matches:
+                    match_type = "exact"
             followup = pending if pending.get("intent")=="payment" and not action_words else {}
-            amount_text = named or followup.get("amount")
+            amount_text = supplied_amount[1] if continuation else named or followup.get("amount")
             purpose_match = re.search(r"(?:назначение\s*[:–-]\s*|\bза\s+)(.+)",text,re.I)
-            purpose = purpose_match.group(1).strip(" .") if purpose_match else followup.get("purpose")
-            if len(matches) != 1 or not amount_text or not purpose:
-                return finish(request,ctx,reply("clarification","Укажите получателя, сумму в BYN и назначение платежа.",
-                                   options=[{"label":c["name"],"value":c["name"]} for c in matches] if len(matches)>1 else [],
-                                   steps=["Проверен справочник контрагентов"]),
-                              {"intent":"payment","amount":amount_text,"purpose":purpose,
-                               "counterparty":matches[0]["counterparty_id"] if len(matches)==1 else None})
-            try:
-                amount = minor(amount_text)
-            except (ArithmeticError,ValueError):
-                return finish(request,ctx,reply("clarification","Укажите положительную сумму в BYN с точностью до копейки."))
-            cp = matches[0]
-            if not re.fullmatch(r"BY[A-Z0-9]{26}",cp.get("account","")) or not re.fullmatch(r"\d{9}",cp.get("unp","")):
-                return finish(request,ctx,reply("error","Реквизиты получателя в справочнике неполные."))
-            _, limit = current_settings(request,ctx)
-            warning = HISTORY_UNKNOWN
-            if allowed and amount <= limit:
-                history = await call("GET",prefix+"/documents","check_recipient_history",params={"statusId":17041,"limit":100})
-                known = any(attrs(d).get(ACCOUNT)==ctx["account"] and
-                            attrs(d).get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER")==cp["unp"] and
-                            attrs(d).get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT")==cp["account"] for d in history)
-                warning = None if known else NEW_RECIPIENT
-            fields = {ACCOUNT:ctx["account"],RECIPIENT:cp["name"],AMOUNT:money(amount),PURPOSE:purpose,DATE:FIXTURE_DAY,
-                      "COMMON_COLUMNS_CONTRAGENT_ACCOUNT":cp["account"],
-                      "COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER":cp["unp"]}
-            if cp.get("bic"):
-                fields["COMMON_COLUMNS_CONTRAGENT_BANK_BIC"] = cp["bic"]
-            return await make_draft(fields,["Получатель и реквизиты взяты из справочника"],warning=warning)
+            purpose = pending.get("purpose") if continuation else (purpose_match.group(1).strip(" .") if purpose_match else (intent.get("purpose") or followup.get("purpose")))
+            _, limit, _, _ = current_settings(request,ctx)
+            if amount_text:
+                try:
+                    amount = minor(amount_text)
+                except (ArithmeticError,ValueError):
+                    return finish(request,ctx,reply("clarification","Укажите положительную сумму в BYN с точностью до копейки."))
+            name_match = re.search(r'\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО)\s+(?:«[^»]+»|"[^"]+"|[^,;\n]+?))(?=\s*(?:[,;]|$|УНП\b|IBAN\b|БИК\b|\d+\s*BYN))',text,re.I)
+            bic_match = re.search(r"\b(?:БИК|BIC)\s*:?\s*([A-Z]{4}BY[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b",text,re.I)
+            unique_names = {clean(m.get("name","")) for m in matches if m.get("name")}
+            if len(unps)>1 or len(ibans)>1 or (len(matches)>1 and len(unique_names)>1):
+                opts = [{"label": f"{m['name']} (УНП {m.get('unp','')})", "value": f"Оплати {m['name']} {amount_text or ''} BYN".strip()} for m in matches[:4]]
+                return finish(request,ctx,reply("clarification","Нашёл несколько вариантов. Уточните получателя.", options=opts),
+                              {"intent":"payment","amount":amount_text,"purpose":purpose})
+            known_accounts: list[dict] = []
+            seen_acc_nums: set[str] = set()
+            for m in matches:
+                acc_val = re.sub(r"\s+", "", (m.get("account") or "")).upper()
+                if acc_val and acc_val not in seen_acc_nums:
+                    seen_acc_nums.add(acc_val)
+                    known_accounts.append({
+                        "account": acc_val,
+                        "label": f"{acc_val} · {m.get('name','')}",
+                        "unp": m.get("unp", ""),
+                        "bic": m.get("bic", ""),
+                    })
+            cp = matches[0] if matches else {}
+            name = cp.get("name") or (name_match[1].strip() if name_match else None)
+            labeled = re.search(r"оплати получателю:\s*([^,]+(?:, (?!\d)[^,]+)*)",text,re.I)
+            if labeled:
+                name = labeled[1].strip()
+                if not ibans:
+                    cp = {}
+            if name and "»" in name: name = name.split("»",1)[0]+"»"
+            unp = next(iter(unps),cp.get("unp",""))
+            account = re.sub(r"\s+", "", next(iter(ibans),cp.get("account",""))).upper()
+            bic = bic_match[1].upper() if bic_match else cp.get("bic","")
+            if not purpose and cp.get("last_purpose"):
+                purpose = cp["last_purpose"]
+            photo = json.loads(invoice["metadata"] or "{}") if invoice and invoice["requisites"] and invoice["requisites"] in text else {}
+            if photo.get("route") in {"RU","IBAN"}:
+                name, account, bic = photo["recipient"],photo["account"],photo["bic"]
+                cp, unp, known_accounts = {}, "", []
+            elif photo.get("route")=="BY-budget":
+                cp, account, unp, known_accounts = {}, "", "", []
+            if not name or not amount_text:
+                missing = []
+                if not name: missing.append("название получателя")
+                if not amount_text: missing.append("сумму в BYN")
+                return finish(request,ctx,reply("clarification","Укажите "+" и ".join(missing)+"."),
+                              {"intent":"payment","amount":amount_text,"purpose":purpose,"counterparty":cp.get("counterparty_id"),
+                               "request_text":text,"invoice":invoice["requisites"] if invoice and invoice["requisites"] in text else None})
+            if account and photo.get("route") not in {"RU","IBAN"} and not validate_iban(account):
+                return finish(request,ctx,reply("error","Некорректный формат IBAN получателя. Проверьте реквизиты.",
+                                                risk_assessment=RiskAssessment(level="RED", warnings=["Невалидный IBAN"], block_reason="Невалидный IBAN")))
+            if unp and not validate_unp(unp):
+                return finish(request,ctx,reply("error","Некорректный формат УНП (требуется 9 цифр).",
+                                                risk_assessment=RiskAssessment(level="RED", warnings=["Невалидный УНП"], block_reason="Невалидный УНП")))
+            contact = None
+            if (not cp or cp.get("from_history")) and unp and account:
+                key = f"AUTO-{unp}-{account}"
+                contact = dict(counterparty_id=key,name=name,unp=unp,account=account,bic=bic)
+            known = False
+            requisites_changed = False
+            if allowed:
+                for doc in history_docs:
+                    values = attrs(doc)
+                    doc_acc = re.sub(r"\s+", "", (values.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT") or "")).upper()
+                    if ((unp and values.get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER")==unp)
+                        or (account and doc_acc==account)
+                        or (not unp and not account and clean(values.get(RECIPIENT) or "")==clean(name))):
+                        known = True
+                        break
+                requisites_changed = known and not cp
+
+            bal = await call("GET", f"/accounts/{ctx['account']}/balance", "get_balance")
+            balance_minor = int(100 * Decimal(bal["balance"]))
+            risk = assess_risk(
+                amount_minor=amount,
+                balance_minor=balance_minor,
+                limit_minor=limit,
+                allow_payments=allowed_pay,
+                allow_history=allowed,
+                known_in_history=known,
+                matched_in_directory=bool(cp),
+                match_type=match_type,
+                requisites_changed=requisites_changed,
+            )
+            emit_event(session_id=ident, trace_id=trace, step="risk_assessment", status=403 if risk.level == "RED" else 200, detail=f"Уровень риска: {risk.level}", risk_level=risk.level)
+            if risk.level == "RED":
+                core = await provider.reason(
+                    operation="payment_blocked",
+                    user_text=text,
+                    facts={"recipient": name, "amount": money(amount), "balance": bal["balance"], "limit": money(limit)},
+                    risk_level="RED",
+                    warnings=risk.warnings,
+                    default_message=risk.block_reason or "Операция заблокирована правилами безопасности.",
+                    default_steps=["Проверены реквизиты и баланс", "Скоринг риска: RED — жёсткая блокировка"],
+                )
+                log(request, ident, trace, "risk_block_red", 403)
+                return finish(request, ctx, reply("error", core.ui_message, steps=core.steps, risk_assessment=risk))
+
+            warning = " ".join(risk.warnings) if risk.warnings else None
+            fields = {ACCOUNT:ctx["account"],RECIPIENT:name,AMOUNT:money(amount),PURPOSE:purpose or "",DATE:FIXTURE_DAY,
+                      "COMMON_COLUMNS_CONTRAGENT_ACCOUNT":account,"COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER":unp}
+            if photo: fields["PHOTO_DETAILS"] = json.dumps(photo,ensure_ascii=False)
+            if bic: fields["COMMON_COLUMNS_CONTRAGENT_BANK_BIC"] = bic
+            prep_steps = ["Реквизиты автоматически подтянуты из БД" if cp else "Получатель подготовлен"]
+            return await make_draft(fields, prep_steps, warning=warning, contact=contact, risk=risk, known_accounts=known_accounts)
         if not allowed and (operation != "forecast" or not named):
             log(request,ident,trace,"history_access_denied",403)
-            return finish(request,ctx,reply("error",HISTORY_DISABLED,steps=["Доступ к выписке остановлен настройкой"]))
+            return finish(request,ctx,reply("error",HISTORY_DISABLED,steps=["Доступ к выписке остановлен настройкой"],
+                                            risk_assessment=RiskAssessment(level="RED", warnings=[HISTORY_DISABLED], block_reason=HISTORY_DISABLED)))
+        if operation == "forecast" and not allowed_bal:
+            log(request, ident, trace, "balance_access_denied", 403)
+            return finish(request, ctx, reply("error", BALANCE_DISABLED, steps=["Доступ к балансу остановлен настройкой"],
+                                              risk_assessment=RiskAssessment(level="RED", warnings=[BALANCE_DISABLED], block_reason=BALANCE_DISABLED)))
         records = [] if operation=="forecast" and named else await call("GET",prefix+"/documents","search_documents",params=params)
         historical = [doc for doc in records if doc["status"]["name"]=="Исполнен" and attrs(doc).get(AMOUNT)
                       and attrs(doc).get(ACCOUNT)==ctx["account"]]
@@ -432,6 +895,22 @@ async def chat(request: Request, ident: str, body: ChatIn):
         found = [doc for doc in historical if doc["id"]==selected_id] if selected_id else explicit
         if not found and query and (contains(text, query) or query == pending.get("recipient")) and not selected_id:
             found = [doc for doc in historical if contains(query,attrs(doc).get(RECIPIENT) or "")]
+        if not found and query and not selected_id:
+            # Fuzzy fallback across historical recipient names
+            pseudo_cps = [{"name": attrs(d).get(RECIPIENT) or "", "doc": d} for d in historical]
+            fuzzy_hits, _ = match_counterparties(query, pseudo_cps)
+            found = [h["doc"] for h in fuzzy_hits]
+        if not found and not query and operation == "search" and re.search(r"сч[её]т|реквизит|в бд", lower):
+            last_rec = (context.get("last") or {}).get("facts", {}).get("draft", {}).get("recipient") or ""
+            if last_rec:
+                pseudo_cps = [{"name": attrs(d).get(RECIPIENT) or "", "doc": d} for d in historical]
+                fuzzy_hits, _ = match_counterparties(last_rec, pseudo_cps)
+                found = [h["doc"] for h in fuzzy_hits]
+                if found:
+                    fact = view(found[0])
+                    acc_list = sorted({attrs(d).get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT") for d in found if attrs(d).get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT")})
+                    msg = f"Для «{fact['recipient']}» в БД найден счёт: {', '.join(acc_list)}." if acc_list else f"Найден документ по «{fact['recipient']}», но счёт получателя не указан."
+                    return finish(request, ctx, reply("answer", msg, facts={"source_document": fact, "accounts": acc_list}, steps=steps + ["Поиск счёта получателя в БД"], risk_assessment=RiskAssessment(level="GREEN", warnings=[])))
         if not found and (query or selected_id) and operation != "forecast":
             return finish(request,ctx,reply("clarification","Платежи по этому получателю не найдены. Уточните название, период или счёт.",
                                             steps=steps),{"intent":operation})
@@ -448,11 +927,25 @@ async def chat(request: Request, ident: str, body: ChatIn):
             remaining = baseline-costs
             assumption = ("Сумма будущего платежа взята из запроса." if named else
                           "Предполагаем, что выбранные исторические списания повторятся. Другие будущие операции неизвестны.")
-            return finish(request,ctx,reply("answer",f"Баланс {bal['balance']} BYN, расходы {money(costs)} BYN. " +
-                (f"Останется {money(remaining)} BYN." if remaining>=0 else f"Не хватит {money(-remaining)} BYN."),
-                facts={"balance":bal["balance"],"expenses":money(costs),"projected_balance":money(remaining),
-                       "documents":[] if named else [view(d) for d in (found or historical)]},assumptions=[assumption],
-                steps=steps+["Получен актуальный баланс","Вычтены указанные расходы"]))
+            forecast_facts = {"balance":bal["balance"],"expenses":money(costs),"projected_balance":money(remaining),
+                              "documents":[] if named else [view(d) for d in (found or historical)]}
+            default_msg = (f"Баланс {bal['balance']} BYN, расходы {money(costs)} BYN. " +
+                           (f"Останется {money(remaining)} BYN." if remaining>=0 else f"Не хватит {money(-remaining)} BYN."))
+            core = await provider.reason(
+                operation="forecast",
+                user_text=text,
+                facts=forecast_facts,
+                risk_level="GREEN" if remaining >= 0 else "YELLOW",
+                warnings=[] if remaining >= 0 else ["Недостаточно средств для планируемого списания"],
+                default_message=default_msg,
+                default_steps=steps+["Получен актуальный баланс","Вычтены указанные расходы"],
+            )
+            log(request, ident, trace, "core_ai_reason", 200)
+            return finish(request,ctx,reply("answer",core.ui_message,
+                facts=forecast_facts,assumptions=[assumption],
+                steps=core.steps,
+                risk_assessment=RiskAssessment(level="GREEN" if remaining >= 0 else "YELLOW",
+                                               warnings=[] if remaining >= 0 else ["Прогнозный остаток отрицательный"])))
         if operation == "repeat" and not found and not re.search(r"аренд|плат[её]ж|операци|документ",lower):
             return finish(request,ctx,reply("clarification","Уточните, какой платёж повторить: назовите получателя или период.",
                                             steps=steps),{"intent":"repeat"})
@@ -470,12 +963,50 @@ async def chat(request: Request, ident: str, body: ChatIn):
         source = found[0]
         fact = view(source)
         if operation == "search":
-            return finish(request,ctx,reply("answer",f"{fact['date']} · {fact['recipient']} · {fact['amount']} BYN. {fact['purpose']}",
-                                            facts={"source_document":fact},steps=steps+["Выбран исходный документ из ответа API"]))
+            core = await provider.reason(
+                operation="search",
+                user_text=text,
+                facts={"source_document": fact},
+                risk_level="GREEN",
+                warnings=[],
+                default_message=f"{fact['date']} · {fact['recipient']} · {fact['amount']} BYN. {fact['purpose']}",
+                default_steps=steps+["Выбран исходный документ из ответа API"],
+            )
+            log(request, ident, trace, "core_ai_reason", 200)
+            return finish(request,ctx,reply("answer",core.ui_message,
+                                            facts={"source_document":fact},steps=core.steps,
+                                            risk_assessment=RiskAssessment(level="GREEN", warnings=[])))
         excluded = {DATE,"COMMON_COLUMNS_DOC_NUMBER","COMMON_COLUMNS_DATE_RECEIVED","COMMON_COLUMNS_DATE_EXECUTED"}
         fields = {k:v for k,v in attrs(source).items() if k not in excluded}
         fields[DATE] = FIXTURE_DAY
-        return await make_draft(fields,steps+["Реквизиты взяты из исходного документа"],source=fact)
+        repeat_amt = named
+        if not repeat_amt:
+            amt_m = re.search(r"(?:сумма|на)\s+(\d+(?:[.,]\d{1,2})?)\b", lower)
+            if amt_m:
+                repeat_amt = amt_m.group(1)
+        if repeat_amt:
+            try:
+                fields[AMOUNT] = money(minor(repeat_amt))
+            except (ArithmeticError, ValueError):
+                return finish(request,ctx,reply("clarification","Укажите положительную сумму в BYN с точностью до копейки.",steps=steps))
+        bal = await call("GET", f"/accounts/{ctx['account']}/balance", "get_balance")
+        repeat_risk = assess_risk(
+            amount_minor=minor(fields[AMOUNT]),
+            balance_minor=int(100 * Decimal(bal["balance"])),
+            limit_minor=limit_minor,
+            allow_payments=allowed_pay,
+            allow_history=allowed,
+            known_in_history=True,
+            matched_in_directory=True,
+            match_type="exact",
+        )
+        emit_event(session_id=ident, trace_id=trace, step="risk_assessment", status=403 if repeat_risk.level == "RED" else 200, detail=f"Повтор платежа — риск: {repeat_risk.level}", risk_level=repeat_risk.level)
+        if repeat_risk.level == "RED":
+            log(request, ident, trace, "risk_block_red", 403)
+            return finish(request, ctx, reply("error", repeat_risk.block_reason or "Повтор заблокирован правилами безопасности.",
+                                              steps=steps+["Скоринг риска: RED — блокировка"], risk_assessment=repeat_risk))
+        warning = " ".join(repeat_risk.warnings) if repeat_risk.warnings else None
+        return await make_draft(fields,steps+["Реквизиты взяты из исходного документа"],source=fact,warning=warning,risk=repeat_risk)
     except BankFailure as error:
         return finish(request,ctx,reply("error","Тестовый банк временно не отвечает. Повторите запрос или измените параметры."
                                         if error.status>=500 else str(error.detail),
@@ -547,8 +1078,13 @@ async def decision(request: Request, ident: str, draft_id: str, body: ActionIn):
         return finish(request,ctx,Reply(status="error",message=str(error.detail or "Статус отправки неизвестен. Повторите запрос для того же черновика."),
                                         trace_id=trace,facts={"bank_http_status":error.status,"origin_trace_id":row["origin_trace"]},
                                         steps=["Пользователь подтвердил тестовый СМС-код","Тестовый банк не завершил проведение"]))
+    message = f"Документ №{doc['id']} принят банком."
+    if doc["status"]["name"] == "Исполнен":
+        message = f"Платёж №{doc['id']} на {attrs(doc)[AMOUNT]} BYN проведён."
+        if doc.get("balance_after") is not None:
+            message += f" После списания на счёте осталось {doc['balance_after']} BYN."
     return finish(request,ctx,Reply(status="executed" if doc["status"]["name"]=="Исполнен" else "accepted",
-                   message=f"Тестовый документ №{doc['id']}. Статус: {doc['status']['name']}.",trace_id=trace,
+                   message=message,trace_id=trace, options=[Option(label="Последний платёж",value="Покажи последний платёж")],
                    facts={"receipt":view(doc),"origin_trace_id":row["origin_trace"]},
                    steps=["Получено подтверждение с тестовым СМС-кодом","Тестовый банк повторно проверил баланс и вернул статус"]))
 
@@ -561,6 +1097,17 @@ class DirectPaymentIn(BaseModel):
     recipient_unp: str = ""
     amount: float = Field(gt=0)
     purpose: str = "Оплата по договору"
+    mode: Literal["execute", "sign_later", "draft"] = "execute"
+
+
+class DocumentUpdateIn(BaseModel):
+    from_account: str
+    recipient_name: str
+    recipient_account: str = ""
+    recipient_unp: str = ""
+    amount: float = Field(gt=0)
+    purpose: str = "Оплата по договору"
+    status: Literal["Черновик", "На подпись"] = "Черновик"
 
 
 @app.get("/v1/dashboard")
@@ -579,7 +1126,8 @@ def get_dashboard(request: Request, client_id: Optional[int] = None):
                 "legalAddress": c.get("address", "г. Минск"),
             })
 
-        target_client = client_id or (int(companies[0]["id"]) if companies else 0)
+        valid_ids = {int(c["id"]) for c in companies}
+        target_client = client_id if (client_id and client_id in valid_ids) else (int(companies[0]["id"]) if companies else 0)
         acc_rows = conn.execute(
             "SELECT number, balance FROM accounts WHERE client=? ORDER BY number",
             (target_client,),
@@ -618,6 +1166,10 @@ def get_dashboard(request: Request, client_id: Optional[int] = None):
                 "docType": "Платёжное поручение",
                 "customerName": v["recipient"] or v["recipient_account"] or "Контрагент",
                 "isFavorite": bool(d.get("isFavorite", False)),
+                "fromAccount": v["account_number"] or "",
+                "recipientAccount": v["recipient_account"] or "",
+                "recipientUnp": v["recipient_unp"] or "",
+                "purpose": v["purpose"] or "",
             })
             if status_name == "Исполнен":
                 transactions.append({
@@ -656,10 +1208,24 @@ def toggle_favorite(request: Request, client_id: int, doc_id: int):
 @app.post("/v1/documents/{client_id}/sign-pending")
 def sign_pending_docs(request: Request, client_id: int):
     with db(request) as conn:
-        rows = conn.execute("SELECT id, payload FROM documents WHERE client=?", (client_id,)).fetchall()
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT id, payload FROM documents d WHERE client=? AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.client=d.client AND a.document=d.id)",
+            (client_id,),
+        ).fetchall()
         for doc_id, raw in rows:
             doc = json.loads(raw)
-            if doc.get("status", {}).get("name") in ("На подпись", "Черновик"):
+            if doc.get("status", {}).get("name") == "На подпись":
+                fields = attrs(doc)
+                acc = fields.get(ACCOUNT)
+                amt = minor(fields.get(AMOUNT, "0"))
+                if acc:
+                    changed = conn.execute(
+                        "UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",
+                        (amt, client_id, acc, amt),
+                    ).rowcount
+                    if not changed:
+                        raise HTTPException(409, f"Недостаточно средств для подписания документа №{doc_id}")
                 doc["status"] = {"id": 17041, "name": "Исполнен"}
                 conn.execute(
                     "UPDATE documents SET payload=? WHERE client=? AND id=?",
@@ -668,22 +1234,75 @@ def sign_pending_docs(request: Request, client_id: int):
     return {"ok": True}
 
 
+@app.post("/v1/documents/{client_id}/{doc_id}/sign")
+def sign_single_doc(request: Request, client_id: int, doc_id: int):
+    with db(request) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = payload(conn, "documents", client_id, doc_id)
+        st = doc.get("status", {}).get("name")
+        if st not in ("На подпись", "Черновик"):
+            raise HTTPException(409, "Документ уже подписан или недоступен для подписи")
+        fields = attrs(doc)
+        acc = fields.get(ACCOUNT)
+        amt = minor(fields.get(AMOUNT, "0"))
+        if acc:
+            changed = conn.execute(
+                "UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",
+                (amt, client_id, acc, amt),
+            ).rowcount
+            if not changed:
+                raise HTTPException(409, "Недостаточно средств на выбранном счёте")
+        doc["status"] = {"id": 17041, "name": "Исполнен"}
+        save(conn, client_id, doc)
+    return {"ok": True, "document_id": doc_id}
+
+
+@app.post("/v1/documents/{client_id}/{doc_id}/update")
+def update_document_fields(request: Request, client_id: int, doc_id: int, body: DocumentUpdateIn):
+    amount_minor = minor(str(round(body.amount, 2)))
+    status_id = 17010 if body.status == "На подпись" else 17000
+    with db(request) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = payload(conn, "documents", client_id, doc_id)
+        if doc.get("status", {}).get("name") not in ("Черновик", "На подпись"):
+            raise HTTPException(409, "Редактирование доступно только для черновиков и документов на подпись")
+        doc["status"] = {"id": status_id, "name": body.status}
+        doc["attributes"] = [
+            {"enumName": ACCOUNT, "value": body.from_account},
+            {"enumName": RECIPIENT, "value": body.recipient_name},
+            {"enumName": AMOUNT, "value": money(amount_minor)},
+            {"enumName": PURPOSE, "value": body.purpose},
+            {"enumName": DATE, "value": FIXTURE_DAY},
+            {"enumName": "COMMON_COLUMNS_CONTRAGENT_ACCOUNT", "value": body.recipient_account},
+            {"enumName": "COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER", "value": body.recipient_unp},
+        ]
+        save(conn, client_id, doc)
+    return {"ok": True, "document_id": doc_id, "status": body.status}
+
+
 @app.post("/v1/payments/direct")
 def create_direct_payment(request: Request, body: DirectPaymentIn):
     amount_minor = minor(str(round(body.amount, 2)))
+    status_map = {
+        "execute": (17041, "Исполнен"),
+        "sign_later": (17010, "На подпись"),
+        "draft": (17000, "Черновик"),
+    }
+    status_id, status_name = status_map[body.mode]
     with db(request) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        changed = conn.execute(
-            "UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",
-            (amount_minor, body.client_id, body.from_account, amount_minor),
-        ).rowcount
-        if not changed:
-            raise HTTPException(409, "Недостаточно средств на выбранном счёте")
+        if body.mode == "execute":
+            changed = conn.execute(
+                "UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",
+                (amount_minor, body.client_id, body.from_account, amount_minor),
+            ).rowcount
+            if not changed:
+                raise HTTPException(409, "Недостаточно средств на выбранном счёте")
         ident = (conn.execute("SELECT max(id)+1 FROM documents").fetchone()[0]) or 1
         doc = {
             "id": ident,
             "docType": "PAYDOCBY",
-            "status": {"id": 17041, "name": "Исполнен"},
+            "status": {"id": status_id, "name": status_name},
             "attributes": [
                 {"enumName": ACCOUNT, "value": body.from_account},
                 {"enumName": RECIPIENT, "value": body.recipient_name},
@@ -698,4 +1317,81 @@ def create_direct_payment(request: Request, body: DirectPaymentIn):
             "INSERT INTO documents VALUES(?,?,?)",
             (body.client_id, ident, json.dumps(doc, ensure_ascii=False)),
         )
-    return {"ok": True, "document_id": ident}
+        if body.recipient_name and body.recipient_account:
+            cp_key = f"DIR-{body.recipient_unp or 'NO'}-{body.recipient_account.replace(' ', '')}"
+            cp_payload = {
+                "counterparty_id": cp_key,
+                "name": body.recipient_name,
+                "unp": body.recipient_unp,
+                "account": body.recipient_account,
+                "bic": "",
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO counterparties(client,id,payload) VALUES(?,?,?)",
+                (body.client_id, cp_key, json.dumps(cp_payload, ensure_ascii=False)),
+            )
+    return {"ok": True, "document_id": ident, "status": status_name}
+
+
+@app.get("/v1/info")
+def get_info_data(request: Request, client_id: Optional[int] = None):
+    with db(request) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS info_store (key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+        )
+        row = conn.execute("SELECT payload FROM info_store WHERE key='bank_info'").fetchone()
+        if not row:
+            seed = {
+                "notifications": [
+                    {"id": "n1", "title": "СМС-подтверждение платежей", "detail": "Активно для всех исходящих переводов", "enabled": True},
+                    {"id": "n2", "title": "Уведомления о зачислениях", "detail": "Push и e-mail при поступлении средств", "enabled": True},
+                    {"id": "n3", "title": "Предупреждения риск-движка ИИ", "detail": "Уведомлять о новых контрагентах и лимитах", "enabled": True},
+                ],
+                "security": {
+                    "auth_method": "Логин + одноразовый СМС-код (OTP)",
+                    "ai_guardrails": "Трёхуровневый скоринг (GREEN / YELLOW / RED)",
+                    "session_timeout": "15 минут неактивности",
+                },
+                "bank_mail": [
+                    {"id": "m1", "date": "01.12.2026", "subject": "Обновление тарифов РКО на 2027 год", "status": "Прочитано"},
+                    {"id": "m2", "date": "28.11.2026", "subject": "Подтверждение лимитов по счёту", "status": "Новое"},
+                ],
+                "templates": [
+                    {"id": "t1", "title": "Запрос выписки с печатью", "desc": "Официальный запрос в отделение банка"},
+                    {"id": "t2", "title": "Уточнение реквизитов платежа", "desc": "Письмо о смене назначения или получателя"},
+                    {"id": "t3", "title": "Справка об остатках на счетах", "desc": "Для контрагентов и налоговой"},
+                ],
+                "branches": [
+                    {"name": "ЦБУ №101 (Головной офис)", "address": "г. Минск, пр-т Независимости, 32А", "hours": "09:00 – 19:00"},
+                    {"name": "ЦБУ №204 (Бизнес-центр)", "address": "г. Минск, ул. Немига, 5", "hours": "09:00 – 18:00"},
+                ],
+                "news": [
+                    {"date": "01.12.2026", "title": "Запущен AI-помощник с проверкой рисков", "summary": "Ассистент проверяет контрагентов и лимиты до подписания."},
+                    {"date": "25.11.2026", "title": "Мгновенные платежи 24/7", "summary": "Переводы в BYN внутри РБ проходят круглосуточно."},
+                ],
+                "bank_req": {
+                    "name": "ОАО «Сбер Банк»",
+                    "bic": "BPSBBY2X",
+                    "unp": "100219673",
+                    "corr_account": "BY00NBRB32000000000000000000",
+                },
+                "bank_day": {
+                    "current_date": FIXTURE_DAY,
+                    "rko_hours": "09:00 – 17:30 (Минск)",
+                    "instant_payments": "Круглосуточно 24/7",
+                },
+                "privacy": "Персональные данные и банковская тайна обрабатываются в соответствии с Законом РБ №99-З. ИИ-ассистент не имеет права самостоятельно списывать средства без подтверждения клиента.",
+            }
+            conn.execute(
+                "INSERT INTO info_store(key, payload) VALUES('bank_info', ?)",
+                (json.dumps(seed, ensure_ascii=False),),
+            )
+            info = seed
+        else:
+            info = json.loads(row[0])
+        client_rows = conn.execute("SELECT id, payload FROM clients ORDER BY id").fetchall()
+        cid = client_id or (client_rows[0][0] if client_rows else 0)
+        acc_count = conn.execute("SELECT count(*) FROM accounts WHERE client=?", (cid,)).fetchone()[0]
+        doc_count = conn.execute("SELECT count(*) FROM documents WHERE client=?", (cid,)).fetchone()[0]
+        info["db_stats"] = {"client_id": cid, "accounts_count": acc_count, "documents_count": doc_count}
+        return info

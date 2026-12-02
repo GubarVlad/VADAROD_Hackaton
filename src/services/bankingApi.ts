@@ -10,7 +10,18 @@ export interface Session {
   account_number: string;
 }
 
+export interface SessionSummary {
+  session_id: string;
+  client_id: number;
+  account_number: string;
+  title: string;
+  turns_count: number;
+}
+
 export interface PaymentDraft {
+  photo_details?: { route?: string; inn?: string; correspondent?: string };
+  recipient_unp?: string | null;
+  recipient_bic?: string | null;
   draft_id: string;
   document_id: number;
   recipient: string | null;
@@ -19,9 +30,17 @@ export interface PaymentDraft {
   currency: 'BYN';
   purpose: string | null;
   recipient_warning?: string | null;
+  known_accounts?: Array<{ account: string; label: string; unp?: string; bic?: string }>;
+}
+
+export interface RiskAssessment {
+  level: 'GREEN' | 'YELLOW' | 'RED';
+  warnings: string[];
+  block_reason?: string | null;
 }
 
 export interface ChatReply {
+  facts?: { suggest_actions?: boolean };
   status:
     | 'answer'
     | 'clarification'
@@ -36,10 +55,13 @@ export interface ChatReply {
   draft: PaymentDraft | null;
   assumptions: string[];
   steps: string[];
+  risk_assessment?: RiskAssessment | null;
 }
 
 export interface SafetySettings {
   allow_history: boolean;
+  allow_balance: boolean;
+  allow_payments: boolean;
   limit_minor: number;
 }
 
@@ -51,6 +73,8 @@ export interface AuditEvent {
 }
 
 export interface Recognition {
+  notice?: string;
+  sources?: {value: string; line: string; x: number; y: number}[];
   text: string;
   suggested_message: string;
 }
@@ -94,6 +118,7 @@ function upload(path: string, file: Blob, contentType: string) {
 }
 
 const imageTypes: Record<string, string> = {
+  pdf: 'application/pdf',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
@@ -111,6 +136,11 @@ const audioTypes: Record<string, string> = {
 };
 
 export const banking = {
+  sessions: (client_id?: number) =>
+    request<SessionSummary[]>(
+      client_id !== undefined ? `/sessions?client_id=${client_id}` : '/sessions'
+    ),
+  history: (id: string) => request<{session: Session; turns: {question: string; answer: string}[]}>(`/sessions/${id}/history`),
   clients: () => request<Client[]>('/clients'),
   session: (client_id: number, account_number: string) =>
     post<Session>('/sessions', { client_id, account_number }),
@@ -118,6 +148,11 @@ export const banking = {
     post<ChatReply>(`/sessions/${session}/messages`, {
       message,
       simulate_bank_error,
+    }),
+  edit: (session: string, draft: PaymentDraft, account: string, purpose: string) =>
+    post<PaymentDraft>(`/sessions/${session}/drafts/${draft.draft_id}/edit`, {
+      recipient_account: account, purpose,
+      previous_account: draft.recipient_account || '', previous_purpose: draft.purpose || '',
     }),
   sms: (session: string, draft: string) =>
     post<SmsChallenge>(`/sessions/${session}/drafts/${draft}/sms`, {}),
@@ -138,9 +173,9 @@ export const banking = {
   saveSettings: (session: string, settings: SafetySettings) =>
     post<SafetySettings>(`/sessions/${session}/settings`, settings),
   audit: (session: string) => request<AuditEvent[]>(`/sessions/${session}/audit`),
-  recognize: (file: File) =>
+  recognize: (file: File, session?: string, page = 1) =>
     upload(
-      'recognize-requisites',
+      'recognize-requisites?page=' + page + (session ? '&session_id=' + encodeURIComponent(session) : ''),
       file,
       imageTypes[file.name.split('.').pop()?.toLowerCase() ?? ''] ?? file.type
     ),

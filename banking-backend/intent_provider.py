@@ -1,17 +1,30 @@
 import json
 import os
 import re
+import sqlite3
 from pathlib import Path
 from typing import Literal, Optional, Protocol
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
-ROUTES = {"balance":"balance","search":"find_transaction","repeat":"prepare_repeat",
-          "forecast":"forecast_rent","explain":"explain_draft","payment":"prepare_payment"}
+ROOT = Path(__file__).parent
+KNOWLEDGE_DB = ROOT / "knowledge.sqlite"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+ROUTES = {
+    "balance": "balance",
+    "search": "find_transaction",
+    "repeat": "prepare_repeat",
+    "forecast": "forecast_rent",
+    "explain": "explain_draft",
+    "payment": "prepare_payment",
+}
 
 
 class ParsedIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     intent: Literal["balance", "search", "repeat", "forecast", "explain", "payment", "unknown"]
     recipient: str
     amount: str
@@ -19,36 +32,119 @@ class ParsedIntent(BaseModel):
     date_to: str
 
 
+class ChatIntent(ParsedIntent):
+    purpose: str
+    conversational_reply: str
+
+
+class CoreReasoningOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ui_message: str
+    steps: list[str] = Field(default_factory=list)
+
+
 class IntentProvider(Protocol):
     model: str
     audit_step: str
 
-    async def classify(self, text: str, pending: Optional[str], catalog: dict) -> ParsedIntent:
+    async def classify(
+        self,
+        text: str,
+        pending: Optional[str],
+        catalog: dict,
+        history=None,
+        permissions: Optional[dict] = None,
+        db_context: Optional[dict] = None,
+    ) -> ParsedIntent:
+        ...
+
+    async def reason(
+        self,
+        *,
+        operation: str,
+        user_text: str,
+        facts: dict,
+        risk_level: str,
+        warnings: list[str],
+        default_message: str,
+        default_steps: list[str],
+    ) -> CoreReasoningOutput:
         ...
 
 
-def intent_messages(text, pending, catalog):
+def query_knowledge(text: str, limit: int = 4) -> list[str]:
+    """Поиск релевантных правил и возможностей в локальной knowledge.sqlite."""
+    if not KNOWLEDGE_DB.exists():
+        return []
+    tokens = re.findall(r"[a-zа-яё0-9]{3,}", text.casefold())
+    if not tokens:
+        return []
+    fts_query = " OR ".join(tokens[:6])
+    results: list[str] = []
+    try:
+        with sqlite3.connect(f"file:{KNOWLEDGE_DB}?mode=ro", uri=True) as conn:
+            rows = conn.execute(
+                "SELECT title, content FROM knowledge_search WHERE knowledge_search MATCH ? AND section IN ('operations', 'rules', 'articles') LIMIT ?",
+                (fts_query, limit),
+            ).fetchall()
+            for title, body in rows:
+                results.append(f"{title}: {body}")
+    except sqlite3.Error:
+        return []
+    return results
+
+
+def intent_messages(text, pending, catalog, history=None, permissions=None, kb_snippets=None, db_context=None):
+    perm_note = ""
+    if permissions:
+        perm_note = " User AI access settings: " + json.dumps(permissions, ensure_ascii=False) + "."
+    kb_note = ""
+    if kb_snippets:
+        kb_note = " Knowledge base snippets: " + " | ".join(kb_snippets) + "."
+    db_note = ""
+    if db_context:
+        db_note = " Client DB context (counterparties, recent payments, last draft): " + json.dumps(db_context, ensure_ascii=False) + "."
     instructions = (
-        "Classify Russian banking requests. Use JSON and return all required fields. "
-        "Only extract recipient and amount explicitly mentioned in the latest message, never infer them. "
-        "Missing values are empty strings. Date fields only for explicit dates or months, ISO YYYY-MM-DD. "
-        "Fixture date December 1 2026. A question about having enough money means forecast. "
-        "Search past payments means search. Repeat past payment means repeat. New payment means payment. "
-        "Previous pending intent may determine a short follow-up. Unrelated requests mean unknown. "
-        "Catalog: " + json.dumps({key:catalog[value] for key,value in ROUTES.items()},ensure_ascii=False) +
-        ". Pending intent: " + str(pending))
-    return [{"role":"system","content":instructions},{"role":"user","content":text}]
+        "You are the External Router & User-Interface AI for a Russian SME Banking Assistant (ИП). "
+        "Understand ANY natural Russian phrasing (slang, typos, compound sentences, 'но сумма 15 рублей а не та которая была', 'давай отправим', 'выполни заного', etc.) "
+        "and classify into JSON with all required fields: "
+        "intent, recipient, amount, purpose, date_from, date_to, conversational_reply (all strings). "
+        "Rules for fields: "
+        "- amount: extract ONLY the numeric amount explicitly requested in the latest message (e.g. '15' or '125.50', without currency words). If user overrides an amount ('не 250, а 15' or 'но сумма 15 рублей'), return '15'. Never invent amounts. "
+        "- recipient: extract recipient name/UNP/IBAN from the latest message (or from db_context if user refers to the last draft/recipient like 'а какой счет найди в бд'). "
+        "- purpose: extract payment purpose if mentioned (e.g. 'за аренду', 'по договору'), else empty string. "
+        "- date_from, date_to: ISO YYYY-MM-DD only for explicit dates/months (fixture date: 2026-12-01). "
+        "Intent rules: "
+        "'balance' = check account balance / остаток / сколько денег; "
+        "'search' = find past payments or recipient account/requisites in DB / выписка / последний платеж / какой счет / найди в бд; "
+        "'repeat' = repeat or re-execute a past payment (even with a new amount, e.g. 'повтори последний платеж но сумма 15') / выполни заново / еще раз; "
+        "'forecast' = check if money is enough / хватит ли денег / сколько останется / прогноз (without creating a draft); "
+        "'explain' = why / объясни / откуда цифры; "
+        "'payment' = create a new payment or transfer / оплати / переведи / отправь / скинь / перечисли / создай черновик; "
+        "'unknown' = ONLY greetings, thanks, help about capabilities, or clearly non-banking off-topic requests (e.g. pizza, weather). "
+        "A pending intent is only for a reply supplying an amount, recipient, purpose or selected document. "
+        "If intent is 'unknown', write conversational_reply in natural friendly Russian addressing the user as 'вы', "
+        "using the knowledge base snippets when relevant. Never invent account numbers, balances, or executed payments. "
+        "For supported banking intents, leave conversational_reply empty. "
+        "Catalog: "
+        + json.dumps({key: catalog[value] for key, value in ROUTES.items() if value in catalog}, ensure_ascii=False)
+        + ". Pending intent: "
+        + str(pending)
+        + perm_note
+        + kb_note
+        + db_note
+    )
+    return [{"role": "system", "content": instructions}, *(history or []), {"role": "user", "content": text}]
 
 
 def local_rule_classify(text: str, pending: Optional[str]) -> ParsedIntent:
     lower = text.casefold().replace("ё", "е").strip()
 
-    # Extract amount if present
     normalized = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))", "", text).replace(",", ".")
     amt_match = re.search(r"(\d+(?:\.\d{1,2})?)\s*(?:byn|руб(?:лей|ля)?)?", normalized, re.I)
     amount = amt_match.group(1) if amt_match else ""
 
-    # Extract recipient (ООО/ИП/ОАО/ЗАО/ЧУП/УП/ОДО + name or known names)
     rec_match = re.search(
         r"(?:ооо|ип|оао|зао|чуп|уп|одо)\s+[«\"']?([а-яa-z0-9\- ]{2,40})[»\"']?",
         lower,
@@ -56,6 +152,8 @@ def local_rule_classify(text: str, pending: Optional[str]) -> ParsedIntent:
     recipient = rec_match.group(0).strip() if rec_match else ""
     if not recipient and "альф" in lower:
         recipient = "ООО Альфа"
+    elif not recipient and "склад" in lower:
+        recipient = "ООО Склад Демо"
     elif not recipient and "омикрон" in lower:
         recipient = "ООО Омикрон"
 
@@ -66,15 +164,19 @@ def local_rule_classify(text: str, pending: Optional[str]) -> ParsedIntent:
         intent: ParsedIntent["intent"] = "explain"
     elif re.search(r"хватит|останется|\bесли\b|прогноз|прикин", lower):
         intent = "forecast"
-    elif re.search(r"повтори|такой же плат", lower):
+    elif re.search(r"повтори|такой же плат|занов|заног|продублир|еще раз.*плат", lower):
         intent = "repeat"
-    elif re.search(r"переведи|перечисли|оплати|заплати|подготовь|создай.*плат", lower):
+    elif re.search(r"переведи|перечисли|оплати|заплати|подготовь|создай.*плат|отправ|скин|перекин|закин", lower):
         intent = "payment"
     elif re.search(r"баланс|остаток|сколько денег", lower):
         intent = "balance"
-    elif re.search(r"найди|покажи.*плат|последн.*плат|операц|истори", lower):
+    elif re.search(r"найди|покажи.*плат|последн.*плат|операц|истори|какой счет|в бд|реквизит", lower):
         intent = "search"
-    elif pending in ("balance", "search", "repeat", "forecast", "explain", "payment"):
+    elif pending in ("search", "repeat", "forecast", "payment") and (
+        recipient
+        or re.fullmatch(r"\d+(?:[.,]\d{1,2})?(?:\s*(?:byn|руб(?:лей|ля)?))?", lower)
+        or re.match(r"(?:унп|iban|назначение)\s*[:№]?", lower)
+    ):
         intent = pending  # type: ignore[assignment]
     else:
         intent = "unknown"
@@ -88,80 +190,173 @@ def local_rule_classify(text: str, pending: Optional[str]) -> ParsedIntent:
     )
 
 
-class OllamaIntentProvider:
-    audit_step = "local_llama_classify"
+class DualGroqProvider:
+    """
+    Двухагентная архитектура через Groq API:
+    1) Внешний ИИ (GROQ_EXTERNAL_API_KEY) — контакт с пользователем, работа с базой знаний и маршрутизация.
+    2) Внутренний главный ИИ (GROQ_API_KEY) — ядро рассуждений (Chain-of-Thought), скоринг рисков и формирование ответа.
+    """
 
-    def __init__(self, model: str, base_url: str):
-        self.model = model
-        self.url = base_url.rstrip("/") + "/api/chat"
-
-    async def classify(self, text: str, pending: Optional[str], catalog: dict) -> ParsedIntent:
-        fast = local_rule_classify(text, pending)
-        if fast.intent != "unknown":
-            return fast
-        fields = {"intent":{"type":"string","enum":[*ROUTES,"unknown"]}, **{
-            field:{"type":"string"} for field in ("recipient","amount","date_from","date_to")}}
-        try:
-            async with httpx.AsyncClient(timeout=20,trust_env=False) as client:
-                response = await client.post(self.url,json={
-                    "model":self.model,"stream":False,
-                    "messages":intent_messages(text, pending, catalog),
-                    "format":{"type":"object","properties":fields,"required":list(fields),"additionalProperties":False},
-                    "options":{"temperature":0,"num_predict":250}})
-                response.raise_for_status()
-                return ParsedIntent.model_validate_json(response.json()["message"]["content"])
-        except (httpx.HTTPError, ValueError, KeyError):
-            return fast
-
-    async def chat_reply(self, text: str, context_info: str) -> Optional[str]:
-        system = (
-            "Ты — ИИ-ассистент бизнес-банка СБЕР Бизнес (Беларусь, валюта BYN). "
-            "Отвечай кратко, по делу, на русском языке. "
-            "Используй только факты из контекста ниже; не выдумывай суммы, счета или операции. "
-            f"Контекст клиента:\n{context_info}"
-        )
-        try:
-            async with httpx.AsyncClient(timeout=45, trust_env=False) as client:
-                response = await client.post(
-                    self.url,
-                    json={
-                        "model": self.model,
-                        "stream": False,
-                        "keep_alive": "30m",
-                        "messages": [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": text},
-                        ],
-                        "options": {"temperature": 0.2, "num_predict": 140},
-                    },
-                )
-                response.raise_for_status()
-                content = response.json()["message"]["content"].strip()
-                return content or None
-        except (httpx.HTTPError, ValueError, KeyError):
-            return None
-
-
-class GroqIntentProvider:
-    audit_step = "groq_classify"
+    audit_step = "dual_groq_agent"
     fixture = "groq-fixtures.sqlite"
 
     def __init__(self):
-        self.model = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
-        self.api_key = os.environ.get("GROQ_API_KEY")
-        if not self.api_key:
+        self.core_model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+        self.external_model = os.environ.get("GROQ_EXTERNAL_MODEL", self.core_model)
+        self.model = self.core_model
+
+        self.core_api_key = os.environ.get("GROQ_API_KEY")
+        self.external_api_key = os.environ.get("GROQ_EXTERNAL_API_KEY") or self.core_api_key
+        self.audio_api_key = os.environ.get("GROQ_AUDIO_API_KEY") or self.core_api_key
+        self.audio_model = os.environ.get("GROQ_AUDIO_MODEL", "whisper-large-v3-turbo")
+
+        if not self.core_api_key:
             raise ValueError("GROQ_API_KEY is required for INTENT_PROVIDER=groq")
 
-    async def classify(self, text: str, pending: Optional[str], catalog: dict) -> ParsedIntent:
-        messages = intent_messages(text, pending, catalog)
-        messages[0]["content"] += " Return JSON keys intent, recipient, amount, date_from, date_to, all strings."
-        async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
-            response = await client.post("https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": "Bearer " + self.api_key},
-                json={"model": self.model, "messages": messages, "temperature": 0,
-                      "max_completion_tokens": 250, "response_format": {"type": "json_object"}})
+    async def classify(
+        self,
+        text: str,
+        pending: Optional[str],
+        catalog: dict,
+        history=None,
+        permissions: Optional[dict] = None,
+        db_context: Optional[dict] = None,
+    ) -> ChatIntent:
+        """Внешний ИИ: общение с пользователем, поиск в базе знаний, извлечение интента."""
+        kb_snippets = query_knowledge(text)
+        messages = intent_messages(text, pending, catalog, history, permissions, kb_snippets, db_context)
+        payload = {
+            "model": self.external_model,
+            "messages": messages,
+            "temperature": 0,
+            "max_completion_tokens": 700,
+            "response_format": {"type": "json_object"},
+        }
+        if self.external_model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+            payload["reasoning_effort"] = "low"
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "banking_intent",
+                    "strict": True,
+                    "schema": ChatIntent.model_json_schema(),
+                },
+            }
+
+        async with httpx.AsyncClient(timeout=25, trust_env=False) as client:
+            response = await client.post(
+                GROQ_URL,
+                headers={"Authorization": "Bearer " + self.external_api_key},
+                json=payload,
+            )
             response.raise_for_status()
-        return ParsedIntent.model_validate_json(response.json()["choices"][0]["message"]["content"])
+            intent = ChatIntent.model_validate_json(
+                response.json()["choices"][0]["message"]["content"]
+            )
+            if intent.intent == "unknown" and not intent.conversational_reply.strip():
+                kb_context = "\n".join(kb_snippets) if kb_snippets else "Доступны: баланс, поиск платежей, прогноз остатка, повтор и подготовка черновиков с СМС-подтверждением."
+                conversation = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Ты внешний ИИ-ассистент бизнес-банка для ИП. Отвечай по-русски на «вы» в 1–3 предложениях. "
+                            "Опирайся на базу знаний: " + kb_context + " "
+                            "Если просьба вне возможностей банка, вежливо назови ограничение и предложи одно доступное действие "
+                            "(показать баланс, найти платёж, рассчитать остаток или подготовить черновик). "
+                            "Никогда не выдумывай суммы, счета или выполненные операции."
+                        ),
+                    },
+                    *(history or []),
+                    {"role": "user", "content": text},
+                ]
+                try:
+                    social = await client.post(
+                        GROQ_URL,
+                        headers={"Authorization": "Bearer " + self.external_api_key},
+                        json={
+                            "model": self.external_model,
+                            "messages": conversation,
+                            "temperature": 0.4,
+                            "max_completion_tokens": 400,
+                        },
+                    )
+                    social.raise_for_status()
+                    answer = social.json()["choices"][0]["message"]["content"]
+                    if answer and answer.strip():
+                        intent.conversational_reply = answer.strip()
+                except (httpx.HTTPError, ValueError, KeyError):
+                    pass
+            return intent
+
+    async def reason(
+        self,
+        *,
+        operation: str,
+        user_text: str,
+        facts: dict,
+        risk_level: str,
+        warnings: list[str],
+        default_message: str,
+        default_steps: list[str],
+    ) -> CoreReasoningOutput:
+        """Внутренний главный ИИ (Core Reasoning): формирует понятный Chain-of-Thought и сообщение для UI."""
+        prompt = (
+            "Ты внутреннее ядро рассуждений (Core Reasoning Engine) AI-банкинг агента для ИП. "
+            "На основе ТОЛЬКО проверенных фактов из банковского API и оценки риска сформируй JSON: "
+            '{"ui_message": "...", "steps": ["шаг 1", "шаг 2", ...]}. '
+            "Правила: 1) Используй ТОЛЬКО числа, имена, УНП и статусы из facts. Ничего не выдумывай. "
+            "2) ui_message должен быть кратким, деловым и понятным (1-2 предложения на русском). "
+            "3) steps — 2-4 коротких пошаговых пункта хода мыслей (поиск контрагента, проверка баланса/истории, аудит риска). "
+            "4) Если risk_level == 'RED', чётко объясни причину блокировки."
+        )
+        context_payload = {
+            "operation": operation,
+            "user_request": user_text,
+            "risk_level": risk_level,
+            "warnings": warnings,
+            "facts": facts,
+            "baseline_message": default_message,
+            "baseline_steps": default_steps,
+        }
+        payload = {
+            "model": self.core_model,
+            "messages": [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": json.dumps(context_payload, ensure_ascii=False)},
+            ],
+            "temperature": 0,
+            "max_completion_tokens": 450,
+            "response_format": {"type": "json_object"},
+        }
+        if self.core_model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+            payload["reasoning_effort"] = "low"
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "core_reasoning",
+                    "strict": True,
+                    "schema": CoreReasoningOutput.model_json_schema(),
+                },
+            }
+        try:
+            async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
+                response = await client.post(
+                    GROQ_URL,
+                    headers={"Authorization": "Bearer " + self.core_api_key},
+                    json=payload,
+                )
+                response.raise_for_status()
+                parsed = CoreReasoningOutput.model_validate_json(
+                    response.json()["choices"][0]["message"]["content"]
+                )
+                if parsed.ui_message.strip():
+                    return parsed
+        except (httpx.HTTPError, ValueError, KeyError):
+            pass
+        return CoreReasoningOutput(ui_message=default_message, steps=default_steps)
+
+
+GroqIntentProvider = DualGroqProvider
 
 
 class ReplayIntentProvider:
@@ -169,24 +364,46 @@ class ReplayIntentProvider:
     audit_step = "replay_classify"
 
     def __init__(self, fixture: Path):
-        self.examples = {text: ParsedIntent.model_validate(intent)
-                         for text, intent in json.loads(fixture.read_text()).items()}
+        self.examples = {
+            text: ParsedIntent.model_validate(intent)
+            for text, intent in json.loads(fixture.read_text()).items()
+        }
 
-    async def classify(self, text: str, pending: Optional[str], catalog: dict) -> ParsedIntent:
-        return self.examples.get(text, ParsedIntent(intent="unknown", recipient="", amount="",
-                                                    date_from="", date_to=""))
+    async def classify(
+        self,
+        text: str,
+        pending: Optional[str],
+        catalog: dict,
+        history=None,
+        permissions: Optional[dict] = None,
+        db_context: Optional[dict] = None,
+    ) -> ParsedIntent:
+        return self.examples.get(
+            text,
+            ParsedIntent(intent="unknown", recipient="", amount="", date_from="", date_to=""),
+        )
+
+    async def reason(
+        self,
+        *,
+        operation: str,
+        user_text: str,
+        facts: dict,
+        risk_level: str,
+        warnings: list[str],
+        default_message: str,
+        default_steps: list[str],
+    ) -> CoreReasoningOutput:
+        return CoreReasoningOutput(ui_message=default_message, steps=default_steps)
 
 
 def load_intent_provider() -> IntentProvider:
-    provider = os.environ.get("INTENT_PROVIDER", "ollama")
-    if provider == "ollama":
-        return OllamaIntentProvider(os.environ.get("OLLAMA_MODEL", "llama3:latest"),
-                                    os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
+    provider = os.environ.get("INTENT_PROVIDER", "groq")
     if provider == "groq":
-        return GroqIntentProvider()
+        return DualGroqProvider()
     if provider == "replay":
         fixture = os.environ.get("INTENT_REPLAY_FILE")
         if not fixture:
             raise ValueError("INTENT_REPLAY_FILE is required for INTENT_PROVIDER=replay")
         return ReplayIntentProvider(Path(fixture))
-    raise ValueError(f"Unknown INTENT_PROVIDER: {provider}")
+    raise ValueError(f"Unsupported INTENT_PROVIDER: {provider}. Use 'groq' or 'replay'.")

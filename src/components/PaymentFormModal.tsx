@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import type { Account, CurrencyCode, NewPaymentPayload } from '../types/domain';
+import React, { useEffect, useState } from 'react';
+import type { Account, CurrencyCode, DocumentItem, NewPaymentPayload } from '../types/domain';
 import { ModalSheet } from './ModalSheet';
 
 interface PaymentFormModalProps {
@@ -8,7 +8,8 @@ interface PaymentFormModalProps {
   kindTitle: string;
   defaultCurrency: CurrencyCode;
   accounts: Account[];
-  onSubmitPayment: (payload: NewPaymentPayload) => Promise<void>;
+  initialDoc?: DocumentItem | null;
+  onSubmitPayment: (payload: NewPaymentPayload, editingDocId?: string) => Promise<void>;
 }
 
 export const PaymentFormModal: React.FC<PaymentFormModalProps> = ({
@@ -17,6 +18,7 @@ export const PaymentFormModal: React.FC<PaymentFormModalProps> = ({
   kindTitle,
   defaultCurrency,
   accounts,
+  initialDoc,
   onSubmitPayment,
 }) => {
   const [fromAccountId, setFromAccountId] = useState(
@@ -31,35 +33,67 @@ export const PaymentFormModal: React.FC<PaymentFormModalProps> = ({
   const [purpose, setPurpose] = useState('Оплата по договору №15 от 01.09.2025');
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (!open) return;
+    if (initialDoc) {
+      setFromAccountId(
+        initialDoc.fromAccount ||
+          accounts.find((a) => a.currency === initialDoc.currency)?.id ||
+          accounts[0]?.id ||
+          ''
+      );
+      setRecipientName(initialDoc.customerName || '');
+      setRecipientAccount(initialDoc.recipientAccount || '');
+      setRecipientUnp(initialDoc.recipientUnp || '');
+      setAmount(initialDoc.amount ? initialDoc.amount.toFixed(2) : '0.00');
+      setPurpose(initialDoc.purpose || '');
+    } else {
+      setFromAccountId(
+        accounts.find((a) => a.currency === defaultCurrency)?.id || accounts[0]?.id || ''
+      );
+    }
+  }, [open, initialDoc, accounts, defaultCurrency]);
+
   const selectedAccount =
     accounts.find((a) => a.id === fromAccountId) || accounts[0];
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitWithMode = async (mode: 'execute' | 'sign_later' | 'draft') => {
     const numericAmount = parseFloat(amount.replace(',', '.'));
-    if (!numericAmount || numericAmount <= 0 || !selectedAccount) return;
+    if (!numericAmount || numericAmount <= 0 || !selectedAccount || submitting) return;
 
     setSubmitting(true);
-    await onSubmitPayment({
-      kindTitle,
-      fromAccountId: selectedAccount.id,
-      recipientName: recipientName.trim() || 'Контрагент',
-      recipientAccount: recipientAccount.trim(),
-      recipientUnp: recipientUnp.trim(),
-      amount: numericAmount,
-      currency: selectedAccount.currency,
-      purpose: purpose.trim(),
-    });
-    setSubmitting(false);
-    onClose();
+    try {
+      await onSubmitPayment(
+        {
+          kindTitle,
+          fromAccountId: selectedAccount.id,
+          recipientName: recipientName.trim() || 'Контрагент',
+          recipientAccount: recipientAccount.trim(),
+          recipientUnp: recipientUnp.trim(),
+          amount: numericAmount,
+          currency: selectedAccount.currency,
+          purpose: purpose.trim(),
+          mode,
+        },
+        initialDoc?.id
+      );
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitWithMode('execute');
   };
 
   return (
     <ModalSheet
       open={open}
       onClose={onClose}
-      title={kindTitle}
-      subtitle="Новый платёжный документ"
+      title={initialDoc ? `Редактирование №${initialDoc.id}` : kindTitle}
+      subtitle={initialDoc ? `Статус: ${initialDoc.status}` : 'Новый платёжный документ'}
     >
       <form onSubmit={handleSubmit} className="space-y-3">
         <div className="bg-white rounded-[14px] p-3">
@@ -143,13 +177,33 @@ export const PaymentFormModal: React.FC<PaymentFormModalProps> = ({
           </div>
         </div>
 
-        <button
-          type="submit"
-          disabled={submitting}
-          className="w-full h-[46px] rounded-[12px] bg-[#087481] hover:bg-[#06636e] text-white text-[15px] font-medium shadow-md active:scale-[0.99] transition cursor-pointer"
-        >
-          {submitting ? 'Отправка...' : 'Подписать и отправить'}
-        </button>
+        <div className="space-y-2 pt-1">
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full h-[46px] rounded-[12px] bg-[#087481] hover:bg-[#06636e] text-white text-[15px] font-medium shadow-md active:scale-[0.99] transition cursor-pointer"
+          >
+            {submitting ? 'Отправка...' : 'Подписать и отправить'}
+          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void submitWithMode('sign_later')}
+              className="h-[42px] rounded-[12px] bg-[#e6f4f6] hover:bg-[#d7edf0] text-[#075a65] text-[13px] font-semibold active:scale-[0.99] transition cursor-pointer"
+            >
+              На подпись
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void submitWithMode('draft')}
+              className="h-[42px] rounded-[12px] bg-white border border-[#d6e7ea] hover:bg-[#f6fbfb] text-[#3a464c] text-[13px] font-medium active:scale-[0.99] transition cursor-pointer"
+            >
+              Сохранить черновик
+            </button>
+          </div>
+        </div>
       </form>
     </ModalSheet>
   );

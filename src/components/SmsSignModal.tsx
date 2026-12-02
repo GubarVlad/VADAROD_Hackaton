@@ -5,8 +5,10 @@ interface SmsSignModalProps {
   open: boolean;
   title: string;
   description: string;
+  serverCode?: string;
+  onResendRequest?: () => Promise<string>;
   onClose: () => void;
-  onConfirm: () => Promise<void>;
+  onConfirm: (code?: string) => Promise<void>;
 }
 
 function generateCode(): string {
@@ -17,6 +19,8 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
   open,
   title,
   description,
+  serverCode,
+  onResendRequest,
   onClose,
   onConfirm,
 }) => {
@@ -36,7 +40,7 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
       return;
     }
 
-    const code = generateCode();
+    const code = serverCode || generateCode();
     setExpectedCode(code);
     setDigits(['', '', '', '']);
     setError(null);
@@ -48,7 +52,7 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
       clearTimeout(smsTimer);
       clearTimeout(focusTimer);
     };
-  }, [open]);
+  }, [open, serverCode]);
 
   useEffect(() => {
     if (!open || secondsLeft <= 0) return;
@@ -65,9 +69,14 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
       return;
     }
     setSubmitting(true);
-    await onConfirm();
-    setSubmitting(false);
-    onClose();
+    try {
+      await onConfirm(codeStr);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Ошибка подтверждения');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleDigitChange = (idx: number, val: string) => {
@@ -100,8 +109,8 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
     submitCode(expectedCode);
   };
 
-  const handleResend = () => {
-    const code = generateCode();
+  const handleResend = async () => {
+    const code = onResendRequest ? await onResendRequest().catch(() => expectedCode) : generateCode();
     setExpectedCode(code);
     setDigits(['', '', '', '']);
     setError(null);

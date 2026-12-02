@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Монитор архитектуры ИИ-банкинга (Live)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="live-dot" id="liveDot"></span>
+      <div>
+        <h1>Общая архитектурная диаграмма системы</h1>
+        <p class="subtitle" id="connStatus">Подключение к потоку телеметрии...</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" id="demoFlowBtn" class="btn btn-secondary">Демо-проход</button>
+      <button type="button" id="clearBtn" class="btn btn-ghost">Очистить</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="diagram-panel" aria-label="Архитектурная схема">
+      <div class="canvas-wrap" id="canvasWrap">
+        <svg class="edges-svg" id="edgesSvg"></svg>
+
+        <!-- Actor: User -->
+        <div class="node node-pill" data-node="user" style="left: 44%; top: 2%;">
+          <span class="node-badge">Actor</span>
+          <div class="node-title">Пользователь / ИП</div>
+        </div>
+
+        <!-- Plane 1: Guardrails & Control Plane -->
+        <div class="plane" style="left: 26%; top: 12%; width: 71%; height: 35%;">
+          <div class="plane-label">Guardrails &amp; Control Plane</div>
+
+          <div class="node" data-node="user_ui" style="left: 16%; top: 12%; width: 26%;">
+            <span class="node-badge">Frontend</span>
+            <div class="node-title">Web / Mobile Chat UI</div>
+            <div class="node-meta" id="meta-user_ui">Ожидание</div>
+          </div>
+
+          <div class="node" data-node="guardrails" style="left: 55%; top: 28%; width: 38%;">
+            <span class="node-badge">Guardrail</span>
+            <div class="node-title">Профиль и Политики безопасности</div>
+            <div class="node-meta" id="meta-guardrails">Ожидание</div>
+          </div>
+
+          <div class="node" data-node="router_agent" style="left: 57%; top: 68%; width: 34%;">
+            <span class="node-badge">External AI · Groq</span>
+            <div class="node-title">Router &amp; Intent Agent</div>
+            <div class="node-meta" id="meta-router_agent">Ожидание</div>
+          </div>
+        </div>
+
+        <!-- Plane 2: Execution & Mock Bank -->
+        <div class="plane" style="left: 2%; top: 23%; width: 21%; height: 32%;">
+          <div class="plane-label">Execution &amp; Mock Bank</div>
+
+          <div class="node" data-node="bank_gateway" style="left: 10%; top: 20%; width: 80%;">
+            <span class="node-badge">Gateway</span>
+            <div class="node-title">Bank API Gateway</div>
+            <div class="node-meta" id="meta-bank_gateway">Ожидание</div>
+          </div>
+
+          <div class="node node-db" data-node="mock_bank" style="left: 10%; top: 62%; width: 80%;">
+            <span class="node-badge">SQLite</span>
+            <div class="node-title">Mock Core Banking System</div>
+            <div class="node-meta" id="meta-mock_bank">Ожидание</div>
+          </div>
+        </div>
+
+        <!-- Plane 3: Core Reasoning & Execution Plane -->
+        <div class="plane" style="left: 26%; top: 53%; width: 31%; height: 43%;">
+          <div class="plane-label">Core Reasoning &amp; Execution Plane</div>
+
+          <div class="node" data-node="core_agent" style="left: 12%; top: 13%; width: 76%;">
+            <span class="node-badge">Core AI · Groq</span>
+            <div class="node-title">Core Reasoning Agent</div>
+            <div class="node-meta" id="meta-core_agent">Ожидание</div>
+          </div>
+
+          <div class="node" data-node="risk_engine" style="left: 12%; top: 43%; width: 76%;">
+            <span class="node-badge">Risk Tiers</span>
+            <div class="node-title">Движок скоринга рисков</div>
+            <div class="node-meta" id="meta-risk_engine">GREEN / YELLOW / RED</div>
+          </div>
+
+          <div class="node" data-node="draft_service" style="left: 12%; top: 73%; width: 76%;">
+            <span class="node-badge">Drafts</span>
+            <div class="node-title">Draft &amp; Payment Order Service</div>
+            <div class="node-meta" id="meta-draft_service">Ожидание</div>
+          </div>
+        </div>
+
+        <!-- Plane 4: Knowledge & Retrieval Plane -->
+        <div class="plane" style="left: 60%; top: 53%; width: 37%; height: 43%;">
+          <div class="plane-label">Knowledge &amp; Retrieval Plane</div>
+
+          <div class="node node-db" data-node="knowledge_base" style="left: 6%; top: 15%; width: 42%;">
+            <span class="node-badge">FTS5</span>
+            <div class="node-title">База знаний / Tool Registry</div>
+            <div class="node-meta" id="meta-knowledge_base">Ожидание</div>
+          </div>
+
+          <div class="node node-db" data-node="db_retrieval" style="left: 52%; top: 15%; width: 42%;">
+            <span class="node-badge">SQLite</span>
+            <div class="node-title">БД контрагентов и истории</div>
+            <div class="node-meta" id="meta-db_retrieval">Ожидание</div>
+          </div>
+
+          <div class="node" data-node="validator" style="left: 34%; top: 64%; width: 58%;">
+            <span class="node-badge">Fuzzy &amp; IBAN</span>
+            <div class="node-title">Служба верификации и санитайзинга</div>
+            <div class="node-meta" id="meta-validator">Ожидание</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="feed-panel" aria-label="Поток событий">
+      <div class="feed-header">
+        <h2>Движение запросов</h2>
+        <span class="trace-filter" id="traceFilter" hidden>
+          <span id="traceFilterLabel"></span>
+          <button type="button" id="clearFilterBtn">×</button>
+        </span>
+      </div>
+      <ul class="event-list" id="eventList"></ul>
+    </aside>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

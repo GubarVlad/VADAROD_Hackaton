@@ -52,6 +52,10 @@ export interface DocumentItem {
   docType: string;
   customerName: string;
   isFavorite?: boolean;
+  fromAccount?: string;
+  recipientAccount?: string;
+  recipientUnp?: string;
+  purpose?: string;
 }
 
 export interface StoryBanner {
@@ -124,4 +128,18 @@ export interface NewPaymentPayload {
   amount: number;
   currency: CurrencyCode;
   purpose: string;
+  mode?: 'execute' | 'sign_later' | 'draft';
+}
+
+export interface BankInfoPayload {
+  notifications: Array<{ id: string; title: string; detail: string; enabled: boolean }>;
+  security: { auth_method: string; ai_guardrails: string; session_timeout: string };
+  bank_mail: Array<{ id: string; date: string; subject: string; status: string }>;
+  templates: Array<{ id: string; title: string; desc: string }>;
+  branches: Array<{ name: string; address: string; hours: string }>;
+  news: Array<{ date: string; title: string; summary: string }>;
+  bank_req: { name: string; bic: string; unp: string; corr_account: string };
+  bank_day: { current_date: string; rko_hours: string; instant_payments: string };
+  privacy: string;
+  db_stats?: { client_id: number; accounts_count: number; documents_count: number };
 }

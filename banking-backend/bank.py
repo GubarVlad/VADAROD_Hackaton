@@ -101,7 +101,7 @@ def balance(request: Request, number: str):
 
 @bank.get("/clients/{client}/documents")
 def documents(request: Request, client: int, docType: str = "", statusId: int = 0, dateFrom: str = "",
-              dateTo: str = "", limit: int = 20, offset: int = 0, isFavorite: bool = None):
+              dateTo: str = "", accountNumber: str = "", limit: int = 20, offset: int = 0, isFavorite: bool = None):
     authorize(request, client)
     with db(request) as conn:
         payload(conn,"clients",client)
@@ -115,7 +115,7 @@ def documents(request: Request, client: int, docType: str = "", statusId: int = 
     selected = []
     for doc in docs:
         date = doc_date(attrs(doc))
-        if (docType and doc.get("docType") != docType or statusId and doc["status"]["id"] != statusId
+        if (accountNumber and attrs(doc).get(ACCOUNT) != accountNumber or docType and doc.get("docType") != docType or statusId and doc["status"]["id"] != statusId
                 or dateFrom and date < dateFrom or dateTo and date > dateTo
                 or isFavorite is not None and doc.get("isFavorite",False) != isFavorite):
             continue
@@ -176,7 +176,9 @@ def sign(request: Request, client: int, ident: int):
             raise HTTPException(409,"Черновик изменился")
         fields = attrs(doc)
         amount = minor(fields[AMOUNT])
-        allowed, limit = settings(conn,client,fields[ACCOUNT])
+        allowed, limit, _, allow_payments = settings(conn,client,fields[ACCOUNT])
+        if not allow_payments:
+            raise HTTPException(403,"Подготовка и проведение платежей отключены в настройках доступа ИИ.")
         safety = conn.execute("SELECT * FROM draft_safety WHERE draft=?",(approval["public_id"],)).fetchone()
         if not allowed and (not safety or safety["uses_history"]):
             raise HTTPException(403,HISTORY_DISABLED)
@@ -184,10 +186,16 @@ def sign(request: Request, client: int, ident: int):
             raise HTTPException(409,"Сначала отметьте, что сверили реквизиты получателя")
         if amount > limit:
             raise HTTPException(409,f"Платёж {money(amount)} BYN превышает текущий лимит {money(limit)} BYN.")
+        if not fields.get(PURPOSE) or not fields.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT"):
+            raise HTTPException(409,"Черновик сохранён. Для проведения нужны проверенные реквизиты и назначение платежа.")
+        details = json.loads(fields.get("PHOTO_DETAILS") or "{}")
+        if details.get("route")=="RU" and not all(details.get(k) for k in ("account","inn","bic","correspondent")):
+            raise HTTPException(409,"Неполные российские реквизиты: нужны счёт, ИНН, БИК и корреспондентский счёт.")
         changed = conn.execute("UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",
                                (amount,client,fields[ACCOUNT],amount)).rowcount
         if not changed:
             raise HTTPException(409,"Недостаточно средств на выбранном счёте")
+        doc["balance_after"] = money(conn.execute("SELECT balance FROM accounts WHERE client=? AND number=?", (client,fields[ACCOUNT])).fetchone()[0])
         doc["status"] = {"id":STATUS["Исполнен"],"name":"Исполнен"}
         save(conn,client,doc)
         return doc
