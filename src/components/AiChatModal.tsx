@@ -23,6 +23,7 @@ import {
   type SessionSummary,
 } from '../services/bankingApi';
 import { ChatPaymentCard } from './ChatPaymentCard';
+import { NewDraftForm } from './NewDraftForm';
 
 interface Props {
   open: boolean;
@@ -1016,6 +1017,14 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                       ))}
                     </div>
                   ) : null}
+
+                  {reply?.status === 'clarification' &&
+                    /название получателя и сумму/i.test(reply.message) && (
+                      <NewDraftForm
+                        disabled={busy || recording || !session}
+                        onSubmit={(value) => send(value)}
+                      />
+                    )}
 
                   {reply?.draft && (
                     <ChatPaymentCard

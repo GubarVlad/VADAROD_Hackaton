@@ -138,7 +138,7 @@ export function ChatPaymentCard({ draft, busy, outcome, onSave, onDecision }: Pr
         <div className="mt-3 flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={busy || dirty || saving || !draft.recipient_account || (!!draft.recipient_warning && !reviewed)}
+            disabled={busy || dirty || saving || !draft.recipient_account || !reviewed}
             onClick={async () => {
               // Фото может содержать реквизиты без назначения. Сохраняем
               // понятное назначение перед отправкой, чтобы подтверждение
