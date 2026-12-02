@@ -483,6 +483,7 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         r"(?:пожалуйста[, ]+)?(?:оплати(?:те)?|оплатить|подготовь(?:те)?|создай(?:те)? черновик)"
         r"(?: (?:его|это|её|ее|этот сч[её]т|сч[её]т|по (?:этому |этим )?(?:фото|счету|реквизитам)|по нему))?[.! ]*",lower)
     preview = re.fullmatch(r"(?:покажи|укажи|посмотри|открой)\s+(?:мне\s+)?(?:черновик|реквизиты)(?: по фото)?[.!? ]*|(?:то |это )?фото[, ]+которое я (?:при|по)слал[аи]?[.!? ]*",lower)
+    new_draft_request = bool(re.search(r"\bнов(?:ый|ую|ое)\s+черновик\b|\bхочу\s+(?:сделать\s+)?черновик\b", lower))
     if preview and invoice and not invoice["draft"]:
         return reply("answer","С фото распознано: " + re.sub(r"^Оплати\s+", "", invoice["requisites"]) +
                      ". Черновик ещё не создан.",options=[{"label":"Создать черновик","value":"Создай черновик"}])
@@ -496,7 +497,7 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         lower = text.casefold().replace("ё","е")
     exact_photo = invoice and invoice["requisites"] and text in (invoice["requisites"], "Создай черновик перевода. "+invoice["requisites"])
     if (refers_to_invoice or preview or exact_photo) and invoice and invoice["requisites"]:
-        if invoice["draft"]:
+        if invoice["draft"] and not new_draft_request:
             with db(request) as conn:
                 saved = conn.execute("SELECT document,decision,warning FROM approvals JOIN draft_safety ON draft=public_id WHERE public_id=? AND approvals.session=?",
                                      (invoice["draft"],ident)).fetchone()
@@ -1049,6 +1050,20 @@ async def decision(request: Request, ident: str, draft_id: str, body: ActionIn):
             raise HTTPException(404,"Черновик не найден")
         if row["decision"] and row["decision"] != body.action:
             raise HTTPException(409,"По черновику уже принято другое решение")
+        if body.action == "confirm" and row["decision"] == "confirm":
+            # Идемпотентный повторный клик: возвращаем ту же квитанцию,
+            # не вызывая mock-bank и не списывая деньги повторно.
+            doc = payload(conn, "documents", ctx["client"], row["document"])
+            message = f"Платёж №{doc['id']} уже проведён."
+            if doc.get("balance_after") is not None:
+                message += f" После списания на счёте осталось {doc['balance_after']} BYN."
+            return Reply(
+                status="executed" if doc["status"]["name"] == "Исполнен" else "accepted",
+                message=message,
+                trace_id=trace,
+                facts={"receipt": view(doc), "origin_trace_id": row["origin_trace"]},
+                steps=["Повторное подтверждение распознано", "Возвращена сохранённая квитанция без повторного списания"],
+            )
         if body.action == "confirm":
             challenge = conn.execute("SELECT * FROM payment_sms WHERE draft=?",(draft_id,)).fetchone()
             if not challenge or challenge["expires_at"] <= int(time.time()):
@@ -1060,9 +1075,9 @@ async def decision(request: Request, ident: str, draft_id: str, body: ActionIn):
                 conn.commit()
                 raise HTTPException(400,"Неверный СМС-код")
         safety = conn.execute("SELECT warning,reviewed FROM draft_safety WHERE draft=?",(draft_id,)).fetchone()
-        if body.action=="confirm" and safety and safety["warning"] and not safety["reviewed"]:
-            if not body.reviewed_recipient:
-                raise HTTPException(409,"Сначала отметьте, что сверили реквизиты получателя")
+        if body.action=="confirm" and not body.reviewed_recipient:
+            raise HTTPException(409,"Сначала отметьте, что сверили реквизиты получателя")
+        if body.action=="confirm" and safety and not safety["reviewed"]:
             conn.execute("UPDATE draft_safety SET reviewed=1 WHERE draft=?",(draft_id,))
             conn.execute("INSERT INTO audit(session,trace,step,status,duration_ms) VALUES(?,?,?,?,0)",
                          (ident,trace,"user_review_recipient",200))

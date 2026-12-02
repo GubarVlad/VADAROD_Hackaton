@@ -146,10 +146,14 @@ def local_rule_classify(text: str, pending: Optional[str]) -> ParsedIntent:
     amount = amt_match.group(1) if amt_match else ""
 
     rec_match = re.search(
-        r"(?:ооо|ип|оао|зао|чуп|уп|одо)\s+[«\"']?([а-яa-z0-9\- ]{2,40})[»\"']?",
+        r"(?:ооо|ип|оао|зао|чуп|уп|одо)\s+[«\"']?([а-яa-z0-9\-]+(?:\s+(?!(?:за|на|по|согласно)\b)[а-яa-z0-9\-]+){0,4})[»\"']?",
         lower,
     )
     recipient = rec_match.group(0).strip() if rec_match else ""
+    if recipient:
+        # Не включаем в название сумму и валюту, которые часто идут сразу
+        # после получателя в разговорной команде.
+        recipient = re.sub(r"\s+\d[\w., ]*$", "", recipient).strip()
     if not recipient and "альф" in lower:
         recipient = "ООО Альфа"
     elif not recipient and "склад" in lower:
@@ -166,7 +170,7 @@ def local_rule_classify(text: str, pending: Optional[str]) -> ParsedIntent:
         intent = "forecast"
     elif re.search(r"повтори|такой же плат|занов|заног|продублир|еще раз.*плат", lower):
         intent = "repeat"
-    elif re.search(r"переведи|перечисли|оплати|заплати|подготовь|создай.*плат|отправ|скин|перекин|закин", lower):
+    elif re.search(r"переведи|перечисли|оплати|заплати|подготовь|создай.*(?:плат|чернов)|нов(?:ый|ую|ое)\s+черновик|хочу\s+(?:новый\s+)?черновик|отправ|скин|перекин|закин", lower):
         intent = "payment"
     elif re.search(r"баланс|остаток|сколько денег", lower):
         intent = "balance"
@@ -187,6 +191,32 @@ def local_rule_classify(text: str, pending: Optional[str]) -> ParsedIntent:
         amount=amount,
         date_from=date_from,
         date_to=date_to,
+    )
+
+
+def fallback_chat_intent(text: str, pending: Optional[str]) -> ChatIntent:
+    """Безопасный разбор критичных команд, когда внешний LLM недоступен."""
+    parsed = local_rule_classify(text, pending)
+    reply = ""
+    normalized = text.casefold().replace("ё", "е").strip()
+    ambiguous_draft = bool(
+        re.search(r"созд\w*\s+черн\w*|чернов\w*|сделай\s+драфт", normalized)
+        or re.fullmatch(r"(?:опл|opl)", normalized)
+    )
+    if ambiguous_draft and parsed.intent == "unknown":
+        reply = (
+            "Похоже, вы хотите создать черновик перевода. "
+            "Уточните, пожалуйста, получателя и сумму в BYN."
+        )
+    elif parsed.intent == "unknown":
+        reply = (
+            "Я не могу выполнить этот запрос через банковский чат. "
+            "Могу показать баланс, найти платёж, рассчитать остаток или подготовить черновик."
+        )
+    return ChatIntent(
+        **parsed.model_dump(),
+        purpose="",
+        conversational_reply=reply,
     )
 
 
@@ -243,33 +273,38 @@ class DualGroqProvider:
                 },
             }
 
-        async with httpx.AsyncClient(timeout=25, trust_env=False) as client:
-            response = await client.post(
-                GROQ_URL,
-                headers={"Authorization": "Bearer " + self.external_api_key},
-                json=payload,
-            )
-            response.raise_for_status()
-            intent = ChatIntent.model_validate_json(
-                response.json()["choices"][0]["message"]["content"]
-            )
-            if intent.intent == "unknown" and not intent.conversational_reply.strip():
-                kb_context = "\n".join(kb_snippets) if kb_snippets else "Доступны: баланс, поиск платежей, прогноз остатка, повтор и подготовка черновиков с СМС-подтверждением."
-                conversation = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "Ты внешний ИИ-ассистент бизнес-банка для ИП. Отвечай по-русски на «вы» в 1–3 предложениях. "
-                            "Опирайся на базу знаний: " + kb_context + " "
-                            "Если просьба вне возможностей банка, вежливо назови ограничение и предложи одно доступное действие "
-                            "(показать баланс, найти платёж, рассчитать остаток или подготовить черновик). "
-                            "Никогда не выдумывай суммы, счета или выполненные операции."
-                        ),
-                    },
-                    *(history or []),
-                    {"role": "user", "content": text},
-                ]
-                try:
+        try:
+            async with httpx.AsyncClient(timeout=25, trust_env=False) as client:
+                response = await client.post(
+                    GROQ_URL,
+                    headers={"Authorization": "Bearer " + self.external_api_key},
+                    json=payload,
+                )
+                response.raise_for_status()
+                intent = ChatIntent.model_validate_json(
+                    response.json()["choices"][0]["message"]["content"]
+                )
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            return fallback_chat_intent(text, pending)
+
+        if intent.intent == "unknown" and not intent.conversational_reply.strip():
+            kb_context = "\n".join(kb_snippets) if kb_snippets else "Доступны: баланс, поиск платежей, прогноз остатка, повтор и подготовка черновиков с СМС-подтверждением."
+            conversation = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Ты внешний ИИ-ассистент бизнес-банка для ИП. Отвечай по-русски на «вы» в 1–3 предложениях. "
+                        "Опирайся на базу знаний: " + kb_context + " "
+                        "Если просьба вне возможностей банка, вежливо назови ограничение и предложи одно доступное действие "
+                        "(показать баланс, найти платёж, рассчитать остаток или подготовить черновик). "
+                        "Никогда не выдумывай суммы, счета или выполненные операции."
+                    ),
+                },
+                *(history or []),
+                {"role": "user", "content": text},
+            ]
+            try:
+                async with httpx.AsyncClient(timeout=25, trust_env=False) as client:
                     social = await client.post(
                         GROQ_URL,
                         headers={"Authorization": "Bearer " + self.external_api_key},
@@ -284,9 +319,9 @@ class DualGroqProvider:
                     answer = social.json()["choices"][0]["message"]["content"]
                     if answer and answer.strip():
                         intent.conversational_reply = answer.strip()
-                except (httpx.HTTPError, ValueError, KeyError):
-                    pass
-            return intent
+            except (httpx.HTTPError, ValueError, KeyError):
+                pass
+        return intent
 
     async def reason(
         self,
