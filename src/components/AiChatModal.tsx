@@ -29,6 +29,8 @@ interface Props {
   open: boolean;
   onClose: () => void;
   onDataChanged?: () => void;
+  activeClientId?: number;
+  activeAccountNumber?: string;
 }
 
 interface Message {
@@ -92,7 +94,7 @@ const greeting: Message = {
   text: 'Здравствуйте! Я ИИ-ассистент СБЕР Бизнес. Могу показать баланс, найти платёж, рассчитать остаток или подготовить черновик с подтверждением по СМС.',
 };
 
-export function AiChatModal({ open, onClose, onDataChanged }: Props) {
+export function AiChatModal({ open, onClose, onDataChanged, activeClientId, activeAccountNumber }: Props) {
   const [clients, setClients] = useState<Client[]>([]);
   const [client, setClient] = useState<number>();
   const [account, setAccount] = useState('');
@@ -191,7 +193,13 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
       setSession(undefined);
       return;
     }
-    if (session) return;
+    if (
+      session &&
+      (!activeClientId || session.client_id === activeClientId) &&
+      (!activeAccountNumber || session.account_number === activeAccountNumber)
+    ) {
+      return;
+    }
 
     let active = true;
     banking
@@ -199,12 +207,17 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
       .then(async (list) => {
         if (!active) return;
         const available = list.filter((item) => item.accounts.length);
-        const firstClient = available[0];
+        const firstClient =
+          (activeClientId ? available.find((item) => item.client_id === activeClientId) : undefined) ||
+          available[0];
         if (!firstClient) {
           setError('В тестовом банке нет доступных счетов.');
           return;
         }
-        const firstAcc = firstClient.accounts[0];
+        const firstAcc =
+          (activeAccountNumber && firstClient.accounts.includes(activeAccountNumber)
+            ? activeAccountNumber
+            : undefined) || firstClient.accounts[0];
         try {
           const next = await banking.session(firstClient.client_id, firstAcc);
           const saved = await banking.settings(next.session_id);
@@ -241,7 +254,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     return () => {
       active = false;
     };
-  }, [open, session]);
+  }, [open, session, activeClientId, activeAccountNumber]);
 
   useEffect(() => {
     if (open) bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -555,9 +568,10 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     const sh = vh / camZoom;
     const sx = (vw - sw) / 2;
     const sy = (vh - sh) / 2;
+    const scale = Math.min(1, 2048 / Math.max(vw, vh));
     const canvas = document.createElement('canvas');
-    canvas.width = vw;
-    canvas.height = vh;
+    canvas.width = Math.round(vw * scale);
+    canvas.height = Math.round(vh * scale);
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
@@ -569,7 +583,7 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
           }
         },
         'image/jpeg',
-        0.95
+        0.9
       );
     }
     stopCamera();
@@ -988,43 +1002,6 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                 </ol>
               )}
             </section>
-          )}
-
-          {session && messages.length === 1 && (
-            <div className="mb-3 flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                className={chipClass}
-                disabled={busy}
-                onClick={() => send('Покажи баланс')}
-              >
-                Баланс счёта
-              </button>
-              <button
-                type="button"
-                className={chipClass}
-                disabled={busy}
-                onClick={() =>
-                  send(
-                    session.client_id === 101
-                      ? 'Повтори последний платёж ООО Альфа Демо'
-                      : 'Повтори последний платёж ООО Альфа'
-                  )
-                }
-              >
-                Повторить ООО Альфа
-              </button>
-              <button
-                type="button"
-                className={chipClass}
-                disabled={busy}
-                onClick={() =>
-                  send('Хватит ли денег, если снова оплатить ООО Альфа?')
-                }
-              >
-                Прогноз остатка
-              </button>
-            </div>
           )}
 
           <div className="space-y-3" aria-live="polite">

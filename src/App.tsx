@@ -30,6 +30,7 @@ export function App() {
   const [companies, setCompanies] = useState<Company[]>([]);
   const [activeCompany, setActiveCompany] = useState<Company | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [rates, setRates] = useState<CurrencyRate[]>([]);
@@ -82,6 +83,9 @@ export function App() {
       return prev || compList[0] || null;
     });
     setAccounts(accList);
+    setSelectedAccountId((prev) =>
+      accList.some((a) => a.id === prev) ? prev : accList[0]?.id || ''
+    );
     setTransactions(txList);
     setDocuments(docList);
     setRates(rateList);
@@ -252,6 +256,8 @@ export function App() {
                   activeCompany={activeCompany}
                   onSelectCompany={handleSelectCompany}
                   accounts={accounts}
+                  selectedAccountId={selectedAccountId}
+                  onSelectAccountId={setSelectedAccountId}
                   transactions={transactions}
                   documents={documents}
                   onNavigateTab={setActiveTab}
@@ -302,6 +308,8 @@ export function App() {
               open={aiChatOpen}
               onClose={() => setAiChatOpen(false)}
               onDataChanged={() => void loadData(activeCompany?.id)}
+              activeClientId={activeCompany ? Number(activeCompany.id) : undefined}
+              activeAccountNumber={(accounts.find((a) => a.id === selectedAccountId) || accounts[0])?.number.replace(/\s+/g, '')}
             />
 
             <PaymentFormModal

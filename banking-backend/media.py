@@ -209,13 +209,16 @@ async def extract_requisites_with_llm(text: str, provider) -> str:
     if not isinstance(provider, (GroqIntentProvider, DualGroqProvider)) or not api_key or not model:
         return suggest(text)
     prompt = (
-        "Извлеки банковские реквизиты ПОЛУЧАТЕЛЯ (Исполнителя / Поставщика, НЕ Заказчика/Покупателя) "
-        "из OCR-текста документа, акта или счёта на оплату. "
-        "В табличных документах строки левой и правой колонок могут перемежаться (например, блок Заказчика может попасть между строками названия Исполнителя) — восстанови полное название Исполнителя целиком. "
-        "Для суммы бери итоговую сумму к оплате с НДС (Всего / Итого с НДС), числом с точкой, например 240.00. "
+        "Извлеки банковские реквизиты ПОЛУЧАТЕЛЯ (Исполнителя / Поставщика, НЕ Заказчика и НЕ банка) из OCR-текста. "
+        "ВАЖНО: название банка рядом с р/счет и БИК (ОАО Приорбанк, ОАО Сбер Банк, ОАО Беларусбанк и т.п.) — это БАНК, а НЕ получатель! "
+        "ПОЛУЧАТЕЛЬ указан после Исполнитель / Поставщик / Получатель. "
+        "НИКОГДА не включай ФИО из блока Заказчика (например Занько Арсений Сергеевич) в название организации Исполнителя. "
+        "Если название Исполнителя перенесено на следующую строку (например Общество с ограниченной ответственностью \"Сервис / метрологических услуг\"), "
+        "объедини их в полное название (например ООО «Сервис метрологических услуг»). "
+        "Сокращай Общество с ограниченной ответственностью до ООО, Индивидуальный предприниматель до ИП. "
+        "Для суммы бери итоговую сумму к оплате с НДС (Всего / Итого с НДС) числом с точкой, например 240.00. "
         "Верни JSON с полями: recipient, unp (9 цифр), iban (начинается с BY, без пробелов), "
-        "bic, amount (число с точкой, например 150.00), purpose (назначение платежа, например наименование услуги, номер акта/счёта и договора). "
-        "Если поле не найдено — пустая строка. Исправь очевидные OCR-пробелы внутри IBAN."
+        "bic, amount, purpose (назначение платежа: наименование услуги/работы, акт/счёт и договор). Если поле не найдено — пустая строка."
     )
     payload = {
         "model": model,
@@ -224,7 +227,7 @@ async def extract_requisites_with_llm(text: str, provider) -> str:
             {"role": "user", "content": text[:6000]},
         ],
         "temperature": 0,
-        "max_completion_tokens": 400,
+        "max_completion_tokens": 1500,
         "response_format": {"type": "json_object"},
     }
     if model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
@@ -250,12 +253,14 @@ async def extract_requisites_with_llm(text: str, provider) -> str:
             parsed = ExtractedRequisites.model_validate_json(
                 res.json()["choices"][0]["message"]["content"]
             )
-            iban_clean = re.sub(r"[\s\-]+", "", parsed.iban).upper()
+            homoglyphs = str.maketrans("АВЕКМНОРСТУХавекмнорстух", "ABEKMHOPCTYXABEKMHOPCTYX")
+            iban_clean = re.sub(r"[\s\-]+", "", parsed.iban).translate(homoglyphs).upper()
+            bic_clean = re.sub(r"[\s\-]+", "", parsed.bic).translate(homoglyphs).upper()
             formatted = _format_suggested(
                 parsed.recipient,
                 parsed.unp,
                 iban_clean,
-                parsed.bic,
+                bic_clean,
                 parsed.amount,
                 parsed.purpose,
             )
@@ -266,16 +271,52 @@ async def extract_requisites_with_llm(text: str, provider) -> str:
     return suggest(text)
 
 
-async def _run_ocr(cmd: list[str]) -> str:
+def _tesseract_tsv_to_text(tsv: str) -> str:
+    """Reconstruct text from Tesseract TSV while separating left/right columns if 'Заказчик:' is on the right."""
+    words = []
+    for line in tsv.splitlines()[1:]:
+        cols = line.split("\t")
+        if len(cols) >= 12 and cols[11].strip():
+            try:
+                words.append((int(cols[6]), int(cols[7]), cols[11].strip()))
+            except ValueError:
+                continue
+    if not words:
+        return ""
+    split_x = None
+    split_y = None
+    for x, y, txt in words:
+        if re.fullmatch(r"заказчик:?", txt.casefold()) and x > 300:
+            split_x = x - 15
+            split_y = y - 15
+            break
+
+    def _join_lines(items: list[tuple[int, int, str]]) -> list[str]:
+        grouped: dict[int, list[tuple[int, str]]] = {}
+        for x, y, txt in items:
+            grouped.setdefault(round(y / 12), []).append((x, txt))
+        return [" ".join(t for _, t in sorted(grouped[k])) for k in sorted(grouped)]
+
+    if split_x is None or split_y is None:
+        return "\n".join(_join_lines(words))
+    header = [w for w in words if w[1] < split_y]
+    left = [w for w in words if w[1] >= split_y and w[0] < split_x]
+    right = [w for w in words if w[1] >= split_y and w[0] >= split_x]
+    return "\n".join(_join_lines(header) + _join_lines(left) + _join_lines(right))
+
+
+async def _run_ocr(cmd: list[str], timeout: float = 15, fail_on_timeout: bool = True) -> str:
     process = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     try:
-        stdout, _ = await asyncio.wait_for(process.communicate(), 45)
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout)
     except asyncio.TimeoutError as error:
         process.kill()
         await process.wait()
-        raise HTTPException(504, "Распознавание фото заняло слишком много времени") from error
+        if fail_on_timeout:
+            raise HTTPException(504, "Распознавание фото заняло слишком много времени") from error
+        return ""
     if process.returncode:
         return ""
     return stdout.decode(errors="replace").strip()
@@ -331,22 +372,25 @@ async def recognize(request: Request, session_id: str = "", page: int = 1):
                 if original.width*original.height > 64_000_000:
                     raise HTTPException(413,"Снимок слишком большой. Пришлите фрагмент с реквизитами.")
                 normalized = ImageOps.exif_transpose(original).convert("RGB")
-                normalized.thumbnail((3200,3200))
+                normalized.thumbnail((1800,1800))
                 path = Path(temp)/"page.png"
-                normalized.save(path)
-                enhanced = ImageOps.autocontrast(normalized, cutoff=1)
-                enhanced = ImageEnhance.Sharpness(enhanced).enhance(1.5)
-                enhanced_path = Path(temp)/"enhanced.png"
-                enhanced.save(enhanced_path)
+                normalized.save(path, format="PNG", compress_level=1)
+                enhanced = ImageOps.autocontrast(ImageOps.grayscale(normalized), cutoff=2)
+                enhanced = ImageEnhance.Contrast(enhanced).enhance(1.2)
+                enhanced_path = Path(temp)/"enhanced.jpg"
+                enhanced.save(enhanced_path, format="JPEG", quality=88)
         except (UnidentifiedImageError,OSError) as exc:
             raise HTTPException(422,"Не удалось декодировать фото. Экспортируйте его в PNG или JPEG.") from exc
         vision_text = ""
         ocr_bin = ROOT / "ocr_bin"
-        if ocr_bin.exists():
-            vision_text = await _run_ocr([str(ocr_bin), str(enhanced_path)])
+        use_vision_first = ocr_bin.exists() and isinstance(
+            request.app.state.intent_provider, (GroqIntentProvider, DualGroqProvider)
+        )
+        if use_vision_first:
+            vision_text = await _run_ocr([str(ocr_bin), str(enhanced_path)], timeout=3.0, fail_on_timeout=False)
         form_message = ""
         colored = Path(temp)/"values.png"
-        if blue_form_image(path,colored):
+        if not vision_text and blue_form_image(path,colored):
             values = await _run_ocr([binary,str(colored),"stdout","--tessdata-dir",str(ROOT/"tessdata"),"-l","rus+eng","--psm","6"])
             rows = values.splitlines()
             accounts = [i for i,line in enumerate(rows) if re.match(r"^BY[0-9O]{2}[A-Z]{4}",line,re.I)]
@@ -370,13 +414,19 @@ async def recognize(request: Request, session_id: str = "", page: int = 1):
             text = vision_text
             section = vision_text
             sources = []
+        elif use_vision_first:
+            tsv = await _run_ocr([binary, str(enhanced_path), "stdout", "--tessdata-dir", str(ROOT/"tessdata"),
+                                  "-l", "rus+eng", "--psm", "6", "-c", "tessedit_create_tsv=1"])
+            text = _tesseract_tsv_to_text(tsv)
+            section = text
+            sources = []
         else:
             tsv = await _run_ocr([binary,str(enhanced_path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
                                   "-l","rus+eng","--psm","6","-c","tessedit_create_tsv=1"])
             latin_tsv = await _run_ocr([binary,str(enhanced_path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
                                        "-l","eng","--psm","6","-c","tessedit_create_tsv=1"])
             text,section,sources = recipient_layout(tsv,latin_tsv)
-            if not sources:
+            if not sources and not use_vision_first:
                 sparse = await _run_ocr([binary,str(enhanced_path),"stdout","--tessdata-dir",str(ROOT/"tessdata"),
                                          "-l","rus+eng","--psm","11"])
                 card = russian_card(sparse) or foreign_iban_card(section)
@@ -385,6 +435,11 @@ async def recognize(request: Request, session_id: str = "", page: int = 1):
                     form_message = f"Оплати получателю: {card['recipient']}, счёт {card['account']}"
                     notice = "Зарубежный счёт. Для учебного перевода укажите сумму списания в BYN. Конвертация не моделируется."
                     text = sparse
+                elif ocr_bin.exists() and not form_message and not use_vision_first:
+                    vision_text = await _run_ocr([str(ocr_bin), str(enhanced_path)], timeout=4.5, fail_on_timeout=False)
+                    if vision_text:
+                        text = vision_text
+                        section = vision_text
     section = re.sub(r"\bиндивидуальный\s+предприниматель\s*[:–-]?\s*", "ИП ", section, flags=re.I)
     section = re.sub(r"\bобщество\s+с\s+ограниченной\s+ответственностью\s*", "ООО ", section, flags=re.I)
     act = re.search(r"(?im)^исполнитель:",section)
@@ -408,11 +463,12 @@ async def recognize(request: Request, session_id: str = "", page: int = 1):
         if not notice:
             notice = "Бюджетный бланк. Счёт бенефициара скрыт. Введите полный IBAN и сверьте назначение."
             metadata = {"route":"BY-budget"}
-    elif vision_text and not sources:
-        vision_req = await extract_requisites_with_llm(vision_text, request.app.state.intent_provider)
+    elif (vision_text or use_vision_first) and not sources and text.strip():
+        llm_source = vision_text or text
+        vision_req = await extract_requisites_with_llm(llm_source, request.app.state.intent_provider)
         if vision_req:
             requisites = vision_req
-        text = vision_text
+        text = llm_source
     elif vision_text:
         text = vision_text
 

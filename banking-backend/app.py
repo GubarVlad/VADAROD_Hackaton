@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import json
 import secrets
@@ -480,11 +481,11 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         with db(request) as conn:
             first = conn.execute("SELECT question FROM chat_turns WHERE session=? ORDER BY id LIMIT 1",(ident,)).fetchone()
         return reply("answer",f"В начале вы написали: «{first[0]}»." if first else "Это ваше первое сообщение в этом чате.")
-    if re.fullmatch(r"(?:напомни[, ]+)?что я (?:тебя |тебе |вам |вас )?(?:попросил[аи]?|написал[аи]?|сказал[аи]?|спросил[аи]?)(?: в (?:прошлом|предыдущем|последнем) сообщении)?[?.! ]*",lower):
+    if re.fullmatch(r"(?:напомни[, ]+)?(?:что|кому|куда) я (?:тебя |тебе |вам |вас )?(?:попросил[аи]?|написал[аи]?|сказал[аи]?|спросил[аи]?|отправлял[аи]?|отправил[аи]?)(?: (?:в )?(?:прошлом|предыдущем|последнем|последний) (?:сообщении|запрос[е]?))?[?.! ]*",lower):
         if not turns:
             return reply("answer","Это ваше первое сообщение в этом чате.")
         previous = turns[0]["question"]
-        answer = f"Вы написали: «{previous}»."
+        answer = f"Ваш прошлый запрос: «{previous}»."
         if re.fullmatch(r"\d+(?:[.,]\d+)?",previous) and len(turns)>1:
             answer += f" Перед этим вы написали: «{turns[1]['question']}»."
         return reply("answer",answer)
@@ -620,6 +621,43 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         if updated_reply is not None:
             return finish(request, ctx, updated_reply)
         return finish(request, ctx, reply("clarification", "Нет активного черновика для изменения суммы. Сначала создайте черновик платежа."))
+    change_purpose_m = re.fullmatch(
+        r"(?:пожалуйста[, ]+)?(?:(?:измени(?:ть)?|поменя(?:й|ть)|исправ(?:ь|ить)|обнови(?:ть)?|постав(?:ь|ить)|сдела(?:й|ть)|укаж(?:и|ите))\s+)?назначени[ея](?:\s+(?:платежа|в\s+черновике))?\s*(?:на|:|–|-)?\s*(.+?)[.! ]*",
+        text,
+        re.I,
+    )
+    if change_purpose_m and change_purpose_m[1].strip():
+        new_purpose = change_purpose_m[1].strip()[:250]
+        updated_reply = None
+        with db(request) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            arow = conn.execute(
+                "SELECT public_id, document FROM approvals WHERE session=? AND client=? AND coalesce(decision,'')='' ORDER BY rowid DESC LIMIT 1",
+                (ident, ctx["client"]),
+            ).fetchone()
+            if arow:
+                doc = payload(conn, "documents", ctx["client"], arow["document"])
+                if doc["status"]["name"] == "Черновик" and attrs(doc).get(ACCOUNT) == ctx["account"]:
+                    safety_row = conn.execute("SELECT warning FROM draft_safety WHERE draft=?", (arow["public_id"],)).fetchone()
+                    cur_warn = safety_row[0] if safety_row else ""
+                    values = attrs(doc)
+                    values[PURPOSE] = new_purpose
+                    doc["attributes"] = [{"enumName": k, "value": v} for k, v in values.items()]
+                    save(conn, ctx["client"], doc)
+                    conn.execute("UPDATE approvals SET snapshot=? WHERE public_id=?", (json.dumps(doc["attributes"]), arow["public_id"]))
+                    conn.execute("DELETE FROM payment_sms WHERE draft=?", (arow["public_id"],))
+                    updated_view = DraftView(**view(doc), draft_id=arow["public_id"], recipient_warning=cur_warn or None)
+                    updated_reply = reply(
+                        "confirmation_required",
+                        f"Назначение в черновике №{doc['id']} изменено на «{new_purpose}».",
+                        draft=updated_view,
+                        facts={"draft": view(doc)},
+                        steps=[f"Назначение обновлено: «{new_purpose}»"],
+                        risk_assessment=RiskAssessment(level="YELLOW" if cur_warn else "GREEN", warnings=[cur_warn] if cur_warn else []),
+                    )
+        if updated_reply is not None:
+            return finish(request, ctx, updated_reply)
+        return finish(request, ctx, reply("clarification", "Нет активного черновика для изменения назначения. Сначала создайте черновик платежа."))
     provider = request.app.state.intent_provider
     emit_event(session_id=ident, trace_id=trace, step="user_message", status=200, detail=f"Запрос: «{text[:80]}»")
     allowed_hist, limit_minor, allowed_bal, allowed_pay = current_settings(request, ctx)
@@ -696,8 +734,11 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         operation = "forecast"
     if re.search(r"повтори(?:те)?|такой же плат[её]ж|выполн\w*\s+(?:занов|заног|ещ[её]\s+раз)|продублир",lower) and not forecast_only:
         operation = "repeat"
+    is_history_question = bool(re.search(r"\b(?:кому|куда|кто|когда|какой|сколько)\b.*(?:отправлял|переводил|платил|запрос)|(?:последн\w+\s+запрос)", lower))
+    if is_history_question and not forecast_only:
+        operation = "search"
     action_words = re.search(r"повтори|подготовь|оформи|оплат\w*|заплат\w*|перевед\w*|перечисл\w*|провед\w*|создай|сделай|выполни|продублируй|отправ\w*|скин\w*|перекин\w*|закин\w*",lower)
-    if re.search(r"перевед\w*|перечисл\w*|заплат\w*|оплат\w*|отправ\w*|скин\w*|перекин\w*|закин\w*",lower) and operation in ("unknown","search") and not forecast_only:
+    if not is_history_question and re.search(r"перевед\w*|перечисл\w*|заплат\w*|оплат\w*|отправ\w*|скин\w*|перекин\w*|закин\w*",lower) and operation in ("unknown","search") and not forecast_only:
         operation = "payment"
     if operation in ("repeat","payment","forecast") and re.search(r"(?:^|\s)[−-]\s*\d",text):
         return finish(request,ctx,reply("clarification","Укажите положительную сумму в BYN.",steps=["Проверка суммы: отрицательное значение"]),
@@ -787,8 +828,11 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                 conn.execute("INSERT INTO draft_safety(draft,uses_history,warning) VALUES(?,?,?)",
                              (public_id,bool(source),warning))
                 if contact:
-                    conn.execute("INSERT OR IGNORE INTO counterparties(client,id,payload) VALUES(?,?,?)",
-                                 (ctx["client"],contact["counterparty_id"],json.dumps(contact,ensure_ascii=False)))
+                    conn.execute(
+                        "INSERT INTO counterparties(client,id,payload) VALUES(?,?,?) "
+                        "ON CONFLICT(client,id) DO UPDATE SET payload=excluded.payload",
+                        (ctx["client"],contact["counterparty_id"],json.dumps(contact,ensure_ascii=False)),
+                    )
             facts = {"draft": view(doc)}
             if source:
                 facts["source_document"] = source
@@ -861,7 +905,7 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                     amount = minor(amount_text)
                 except (ArithmeticError,ValueError):
                     return finish(request,ctx,reply("clarification","Укажите положительную сумму в BYN с точностью до копейки."))
-            name_match = re.search(r'\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО|РУП|КУП|ГП|ПУП|СООО)\s+(?:«[^»]+»|"[^"]+"|[^,;\n]+?))(?=\s*(?:[,;]|$|УНП\b|IBAN\b|БИК\b|\d+(?:[.,]\d{1,2})?\s*(?:BYN|руб|р\b|бел)|сумма\b))',text,re.I)
+            name_match = re.search(r'\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО|РУП|КУП|ГП|ПУП|СООО)\s+(?:«[^»]+»|"[^"]+"|[^,;\n]+?))(?=\s*(?:[,;]|$|УНП\b|IBAN\b|БИК\b|\d+(?:[.,]\d{1,2})?\s*(?:BYN|руб|р\b|бел)|сумма\b|назначени[ея]\b|\bна\s+(?!сво|мо|второ|трети)|\bза\s+|\bпо\s+(?:договор|акт|сч[её]т)))',text,re.I)
             bic_match = re.search(r"\b(?:БИК|BIC)\s*:?\s*([A-Z]{4}BY[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b",text,re.I)
             unique_names = {clean(m.get("name","")) for m in matches if m.get("name")}
             if len(unps)>1 or len(ibans)>1 or (len(matches)>1 and len(unique_names)>1):
@@ -933,7 +977,18 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                     }
                     match_type = "exact"
 
-            name = cp.get("name") or (name_match[1].strip() if name_match else None) or (llm_recipient or None)
+            explicit_name = (name_match[1].strip() if name_match else None) or (llm_recipient or None)
+            cp_name = cp.get("name") or ""
+            if explicit_name and cp_name and cp.get("counterparty_id") != "SELF":
+                exp_tokens = {t for t in re.findall(r"[а-яa-z0-9]+", explicit_name.casefold()) if len(t) >= 3 and t not in {"ооо", "оао", "зао", "руп", "чуп", "одо"}}
+                cp_tokens = {t for t in re.findall(r"[а-яa-z0-9]+", cp_name.casefold()) if len(t) >= 3 and t not in {"ооо", "оао", "зао", "руп", "чуп", "одо"}}
+                if exp_tokens and cp_tokens and not (exp_tokens & cp_tokens) and cp.get("counterparty_id", "").startswith(("AUTO-", "HIST-")):
+                    name = explicit_name
+                    cp = {}
+                else:
+                    name = cp_name
+            else:
+                name = cp_name or explicit_name
             labeled = re.search(r"оплати получателю:\s*([^,]+(?:, (?!\d)[^,]+)*)",text,re.I)
             if labeled:
                 name = labeled[1].strip()
@@ -943,8 +998,6 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
             unp = next(iter(unps), cp.get("unp") or followup.get("unp", ""))
             account = re.sub(r"\s+", "", next(iter(ibans), cp.get("account") or followup.get("account", ""))).upper()
             bic = bic_match[1].upper() if bic_match else (cp.get("bic") or followup.get("bic", ""))
-            if not purpose and cp.get("last_purpose"):
-                purpose = cp["last_purpose"]
             photo = json.loads(invoice["metadata"] or "{}") if invoice and invoice["requisites"] and invoice["requisites"] in text else {}
             if photo.get("route") in {"RU","IBAN"}:
                 name, account, bic = photo["recipient"],photo["account"],photo["bic"]
@@ -1091,7 +1144,11 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                 risk_assessment=RiskAssessment(level="GREEN" if remaining >= 0 else "YELLOW",
                                                warnings=[] if remaining >= 0 else ["Прогнозный остаток отрицательный"])),
                 next_pending)
-        if operation == "repeat" and not found and not re.search(r"аренд|плат[её]ж|операци|документ",lower):
+        if operation == "repeat" and not found and not query and not selected_id:
+            last_src = (context.get("last") or {}).get("facts", {}).get("source_document") or {}
+            if last_src.get("document_id"):
+                found = [doc for doc in historical if doc["id"] == last_src["document_id"]]
+        if operation == "repeat" and not found and not re.search(r"аренд|плат[её]ж|операци|документ|этот|его",lower):
             return finish(request,ctx,reply("clarification","Уточните, какой платёж повторить: назовите получателя или период.",
                                             steps=steps),{"intent":"repeat"})
         found = found or historical

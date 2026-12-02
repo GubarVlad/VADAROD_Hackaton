@@ -18,6 +18,8 @@ interface HomeScreenProps {
   accounts: Account[];
   transactions: Transaction[];
   documents: DocumentItem[];
+  selectedAccountId?: string;
+  onSelectAccountId?: (id: string) => void;
   onNavigateTab: (tab: TabId) => void;
   onOpenAiChat: () => void;
   onNotify: (msg: string) => void;
@@ -37,11 +39,23 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   accounts,
   transactions,
   documents,
+  selectedAccountId,
+  onSelectAccountId,
   onNavigateTab,
   onOpenAiChat,
   onNotify,
 }) => {
-  const [accountIndex, setAccountIndex] = useState(0);
+  const [localAccountIndex, setLocalAccountIndex] = useState(0);
+  const accountIndex =
+    selectedAccountId && accounts.length
+      ? Math.max(0, accounts.findIndex((a) => a.id === selectedAccountId))
+      : localAccountIndex;
+  const selectAccountIndex = (next: number) => {
+    setLocalAccountIndex(next);
+    if (accounts[next] && onSelectAccountId) {
+      onSelectAccountId(accounts[next].id);
+    }
+  };
   const [txFilter, setTxFilter] = useState<'all' | 'in' | 'out'>('all');
   const [copied, setCopied] = useState(false);
 
@@ -171,7 +185,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 type="button"
                 aria-label="Предыдущий счет"
                 onClick={() =>
-                  setAccountIndex((i) => (i - 1 + accounts.length) % accounts.length)
+                  selectAccountIndex((accountIndex - 1 + accounts.length) % accounts.length)
                 }
                 className="p-1.5 rounded-full hover:bg-white/10 text-white/80 cursor-pointer"
               >
@@ -183,7 +197,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               <button
                 type="button"
                 aria-label="Следующий счет"
-                onClick={() => setAccountIndex((i) => (i + 1) % accounts.length)}
+                onClick={() => selectAccountIndex((accountIndex + 1) % accounts.length)}
                 className="p-1.5 rounded-full hover:bg-white/10 text-white/80 cursor-pointer"
               >
                 <ChevronRight className="w-5 h-5" />
@@ -274,7 +288,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               key={acc.id}
               type="button"
               aria-label={`Счёт ${idx + 1}`}
-              onClick={() => setAccountIndex(idx)}
+              onClick={() => selectAccountIndex(idx)}
               className={`h-1 rounded-full transition-all cursor-pointer ${
                 idx === accountIndex ? 'w-3.5 bg-white' : 'w-1 bg-white/40'
               }`}
