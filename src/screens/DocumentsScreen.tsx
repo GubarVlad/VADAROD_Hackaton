@@ -82,7 +82,7 @@ export const DocumentsScreen: React.FC<DocumentsScreenProps> = ({
         }}
       >
         <div className="w-8" />
-        <h1 className="text-[17px] font-semibold text-[#1a2124]">
+        <h1 className="text-[18px] font-semibold text-[#1a2124]">
           Статусы документов
         </h1>
         <button
@@ -111,7 +111,7 @@ export const DocumentsScreen: React.FC<DocumentsScreenProps> = ({
               key={chip}
               type="button"
               onClick={() => setSelectedStatus(chip)}
-              className={`shrink-0 h-[32px] px-3.5 rounded-full text-[13px] font-medium transition cursor-pointer ${
+              className={`shrink-0 h-[36px] px-4 rounded-full text-[14px] font-medium transition cursor-pointer ${
                 active
                   ? 'bg-[#1f272a] text-white shadow-xs'
                   : 'bg-white text-[#1a2124] hover:bg-white/80'
@@ -197,15 +197,15 @@ export const DocumentsScreen: React.FC<DocumentsScreenProps> = ({
                     </div>
                   </div>
 
-                  <div className="pl-4 mt-1">
-                    <p className="text-[16px] font-semibold text-[#1a2124]">
+                  <div className="pl-4 mt-1.5">
+                    <p className="text-[17px] font-semibold text-[#1a2124]">
                       {formatMoney(doc.amount)}{' '}
-                      <span className="text-[12px] font-normal text-[#75838a]">
+                      <span className="text-[13px] font-normal text-[#75838a]">
                         {doc.currency}
                       </span>
                     </p>
-                    <p className="text-[12px] text-[#75838a] mt-0.5">{doc.docType}</p>
-                    <p className="text-[12px] text-[#3a464c] mt-0.5 truncate">
+                    <p className="text-[13px] text-[#75838a] mt-0.5">{doc.docType}</p>
+                    <p className="text-[14px] text-[#3a464c] mt-0.5 truncate">
                       {doc.customerName}
                     </p>
                   </div>

@@ -55,7 +55,7 @@ export const BottomNavBar: React.FC<BottomNavBarProps> = ({
       aria-label="Основная навигация"
       className="fixed bottom-0 left-1/2 -translate-x-1/2 z-30 w-full max-w-[420px] bg-[#1f272a] border-t border-white/10 px-1 pb-[env(safe-area-inset-bottom)] shadow-[0_-4px_20px_rgba(0,0,0,0.18)]"
     >
-      <div className="grid grid-cols-5 h-[64px] items-center">
+      <div className="grid grid-cols-5 h-[70px] items-center">
         {NAV_ITEMS.map((item) => {
           const isActive = activeTab === item.id;
           return (
@@ -65,20 +65,20 @@ export const BottomNavBar: React.FC<BottomNavBarProps> = ({
               onClick={() => onSelectTab(item.id)}
               className="relative flex flex-col items-center justify-center gap-1 h-full active:scale-95 transition-transform cursor-pointer"
             >
-              <div className="relative w-6 h-6 flex items-center justify-center">
+              <div className="relative w-7 h-7 flex items-center justify-center">
                 <img
                   src={isActive ? item.activeIcon : item.inactiveIcon}
                   alt={item.label}
-                  className="w-6 h-6 object-contain"
+                  className="w-[26px] h-[26px] object-contain"
                 />
                 {item.id === 'documents' && pendingDocsCount > 0 && (
-                  <span className="absolute -top-1 -right-2 min-w-[16px] h-[16px] px-1 rounded-full bg-[#ef4444] text-white text-[10px] font-semibold flex items-center justify-center leading-none">
+                  <span className="absolute -top-1 -right-2 min-w-[18px] h-[18px] px-1 rounded-full bg-[#ef4444] text-white text-[11px] font-semibold flex items-center justify-center leading-none">
                     {pendingDocsCount}
                   </span>
                 )}
               </div>
               <span
-                className={`text-[11px] leading-[14px] font-medium tracking-[-0.1px] ${
+                className={`text-[12px] leading-[15px] font-medium tracking-[-0.1px] ${
                   isActive ? 'text-[#2cc6d4]' : 'text-[#9aa6ac]'
                 }`}
               >

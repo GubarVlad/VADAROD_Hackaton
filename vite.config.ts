@@ -9,7 +9,7 @@ export default defineConfig(({ mode }) => {
   proxy['/v1'] = env.VITE_PHOTO_DEMO_BACKEND || env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:18600';
   return {
     plugins: [react(), tailwindcss()],
-    server: { port: 5173, host: true, proxy },
+    server: { port: 5173, host: true, allowedHosts: true, proxy },
     preview: { proxy },
   };
 });

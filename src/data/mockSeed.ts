@@ -220,7 +220,8 @@ export const STORY_BANNERS: StoryBanner[] = [
   {
     id: 'st_1',
     title: 'Канал для бизнеса',
-    gradient: 'linear-gradient(135deg, #2794A8 0%, #44B8CB 100%)',
+    gradient: 'linear-gradient(140.17deg, rgb(29, 107, 136) 25.87%, rgb(2, 200, 189) 73.60%)',
+    borderColor: '#1d6b88',
     image: '/assets/figma/b7891.png',
     description:
       'Подписывайтесь на официальный Telegram-канал Сбер Бизнес: новости законодательства, налоги, аналитика и кейсы предпринимателей.',
@@ -229,7 +230,8 @@ export const STORY_BANNERS: StoryBanner[] = [
   {
     id: 'st_2',
     title: 'Реферальная программа',
-    gradient: 'linear-gradient(135deg, #2D938B 0%, #52C4B8 100%)',
+    gradient: 'linear-gradient(153.09deg, rgb(0, 94, 127) 4.69%, rgb(247, 198, 198) 82.06%)',
+    borderColor: '#005e7f',
     image: '/assets/figma/8294d.png',
     description:
       'Рекомендуйте Сбер Бизнес партнёрам и получайте до 150 BYN на расчётный счёт за каждого нового клиента.',
@@ -238,7 +240,8 @@ export const STORY_BANNERS: StoryBanner[] = [
   {
     id: 'st_3',
     title: 'ДМС для бизнеса',
-    gradient: 'linear-gradient(135deg, #3A8D9C 0%, #63BECF 100%)',
+    gradient: 'linear-gradient(-26.91deg, rgb(61, 115, 114) 9.83%, rgb(1, 208, 185) 95.31%)',
+    borderColor: '#3d7372',
     image: '/assets/figma/d830b.png',
     description:
       'Добровольное медицинское страхование для команды и руководителя с гибкими тарифами и телемедициной 24/7.',
@@ -247,7 +250,8 @@ export const STORY_BANNERS: StoryBanner[] = [
   {
     id: 'st_4',
     title: 'Самоинкассация 24/7',
-    gradient: 'linear-gradient(135deg, #1E7B85 0%, #37A7B3 100%)',
+    gradient: 'linear-gradient(140.66deg, rgb(16, 127, 140) 15.07%, rgb(35, 232, 219) 79.33%)',
+    borderColor: '#107f8c',
     image: '/assets/figma/8aaa0.png',
     description:
       'Вносите выручку наличными в банкоматах и терминалах без очередей — мгновенное зачисление на счёт.',
@@ -256,7 +260,8 @@ export const STORY_BANNERS: StoryBanner[] = [
   {
     id: 'st_5',
     title: 'Онлайн-кредит за 15 мин',
-    gradient: 'linear-gradient(135deg, #26788A 0%, #46A4B8 100%)',
+    gradient: 'linear-gradient(153.09deg, rgb(0, 94, 127) 4.69%, rgb(247, 198, 198) 82.06%)',
+    borderColor: '#005e7f',
     image: '/assets/figma/df72d.png',
     description:
       'Оборотное финансирование без залога и визита в отделение на основании данных по вашему счёту.',

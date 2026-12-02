@@ -77,9 +77,9 @@ export const InfoScreen: React.FC<InfoScreenProps> = ({
 
   const renderSection = (title: string, sectionIcon: string, rows: InfoRow[]) => (
     <section className="bg-white rounded-[18px] overflow-hidden shadow-[0_2px_8px_rgba(11,92,102,0.05)]">
-      <div className="px-3.5 pt-3 pb-1.5 flex items-center gap-2">
+      <div className="px-4 pt-3.5 pb-2 flex items-center gap-2">
         <img src={sectionIcon} alt="" className="w-4 h-4" />
-        <h2 className="text-[11px] font-semibold tracking-[0.4px] text-[#5e6c73] uppercase">
+        <h2 className="text-[12px] font-semibold tracking-[0.4px] text-[#5e6c73] uppercase">
           {title}
         </h2>
       </div>
@@ -89,13 +89,13 @@ export const InfoScreen: React.FC<InfoScreenProps> = ({
             key={r.id}
             type="button"
             onClick={() => handleRowClick(r.id)}
-            className="w-full px-3.5 py-3 flex items-center justify-between gap-3 hover:bg-[#f8fbfb] active:bg-[#eff6f7] transition text-left cursor-pointer"
+            className="w-full px-4 py-3.5 flex items-center justify-between gap-3 hover:bg-[#f8fbfb] active:bg-[#eff6f7] transition text-left cursor-pointer"
           >
-            <div className="flex items-center gap-3">
-              <img src={r.icon} alt="" className="w-5 h-5 object-contain" />
-              <span className="text-[14px] text-[#1a2124]">{r.label}</span>
+            <div className="flex items-center gap-3.5">
+              <img src={r.icon} alt="" className="w-6 h-6 object-contain" />
+              <span className="text-[15px] text-[#1a2124]">{r.label}</span>
             </div>
-            <ChevronRight className="w-4 h-4 text-[#a3b1b8]" />
+            <ChevronRight className="w-5 h-5 text-[#a3b1b8]" />
           </button>
         ))}
       </div>

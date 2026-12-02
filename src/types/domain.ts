@@ -62,6 +62,7 @@ export interface StoryBanner {
   id: string;
   title: string;
   gradient: string;
+  borderColor?: string;
   image: string;
   description: string;
   ctaLabel: string;

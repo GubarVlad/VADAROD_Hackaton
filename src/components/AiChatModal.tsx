@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Camera,
-  FileAudio,
+  FileText,
   History,
   Mic,
   Paperclip,
@@ -91,6 +91,8 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
 
   // Camera modal state
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [camZoom, setCamZoom] = useState(1);
+  const [focusPoint, setFocusPoint] = useState<{ x: number; y: number; key: number } | null>(null);
 
   // Virtual SMS state
   const [sms, setSms] = useState<{
@@ -430,6 +432,8 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
 
   async function openLiveCamera() {
     setShowMedia(false);
+    setCamZoom(1);
+    setFocusPoint(null);
     if (navigator.mediaDevices?.getUserMedia) {
       try {
         const s = await navigator.mediaDevices.getUserMedia({
@@ -449,15 +453,57 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
     setShowMedia(true);
   }
 
+  function applyZoom(nextZoom: number) {
+    const clamped = Math.min(3, Math.max(1, Number(nextZoom.toFixed(1))));
+    setCamZoom(clamped);
+    const track = camStream.current?.getVideoTracks()?.[0];
+    if (track && typeof track.getCapabilities === 'function') {
+      const caps = track.getCapabilities() as { zoom?: { min: number; max: number } };
+      if (caps.zoom) {
+        const mapped = Math.min(caps.zoom.max, Math.max(caps.zoom.min, clamped));
+        void track.applyConstraints({ advanced: [{ zoom: mapped } as MediaTrackConstraintSet] }).catch(() => {});
+      }
+    }
+  }
+
+  function handleTapFocus(e: React.MouseEvent<HTMLDivElement>) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    setFocusPoint({ x, y, key: Date.now() });
+    const track = camStream.current?.getVideoTracks()?.[0];
+    if (track && typeof track.applyConstraints === 'function') {
+      void track
+        .applyConstraints({
+          advanced: [
+            {
+              focusMode: 'single-shot',
+              pointsOfInterest: [{ x: x / rect.width, y: y / rect.height }],
+            } as unknown as MediaTrackConstraintSet,
+          ],
+        })
+        .catch(() => {});
+    }
+    setTimeout(() => {
+      setFocusPoint((prev) => (prev && Date.now() - prev.key >= 1000 ? null : prev));
+    }, 1100);
+  }
+
   function capturePhoto() {
     const video = camVideoRef.current;
     if (!video) return;
+    const vw = video.videoWidth || 640;
+    const vh = video.videoHeight || 480;
+    const sw = vw / camZoom;
+    const sh = vh / camZoom;
+    const sx = (vw - sw) / 2;
+    const sy = (vh - sh) / 2;
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || 640;
-    canvas.height = video.videoHeight || 480;
+    canvas.width = vw;
+    canvas.height = vh;
     const ctx = canvas.getContext('2d');
     if (ctx) {
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
       canvas.toBlob(
         (blob) => {
           if (blob) {
@@ -1014,68 +1060,12 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
           </p>
         )}
 
-        {/* Media Attachment Tray */}
-        {showMedia && (
+        {/* Extracted Document / Recognition Strip */}
+        {(pdfFile || recognitionHint || photoOffer || recognized) && (
           <section
-            aria-label="Вложения"
-            className="shrink-0 space-y-2 border-t border-[#d6e7ea] bg-white px-3 py-2.5 animate-fade-in"
+            aria-label="Распознанные данные"
+            className="shrink-0 space-y-2 border-t border-[#d6e7ea] bg-white px-3.5 py-2.5 animate-fade-in"
           >
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={openLiveCamera}
-                disabled={busy || recording}
-                className="inline-flex items-center gap-1.5 rounded-[10px] bg-[#eef6f7] hover:bg-[#e0eff1] px-2.5 py-2 text-[12px] font-medium text-[#075a65] cursor-pointer"
-              >
-                <Camera className="size-4" />
-                Сделать фото
-              </button>
-
-              <label className="relative inline-flex items-center gap-1.5 rounded-[10px] bg-[#eef6f7] hover:bg-[#e0eff1] px-2.5 py-2 text-[12px] font-medium text-[#075a65] cursor-pointer">
-                <Camera className="size-4" />
-                Фото или PDF
-                <input
-                  type="file"
-                  aria-label="Фото или PDF с реквизитами"
-                  className="absolute inset-0 w-full opacity-0 cursor-pointer"
-                  disabled={busy || recording}
-                  accept=".pdf,application/pdf,image/jpeg,image/png,image/heic,image/heif,.heic,.heif"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    e.target.value = '';
-                    if (file) extract('photo', file);
-                  }}
-                />
-              </label>
-
-              {voiceEnabled && (
-                <label className="relative inline-flex items-center gap-1.5 rounded-[10px] bg-[#eef6f7] hover:bg-[#e0eff1] px-2.5 py-2 text-[12px] font-medium text-[#075a65] cursor-pointer">
-                  <FileAudio className="size-4" />
-                  Аудиофайл
-                  <input
-                    type="file"
-                    aria-label="Аудиофайл"
-                    className="absolute inset-0 w-full opacity-0 cursor-pointer"
-                    disabled={busy || recording}
-                    accept="audio/*,.m4a,.mp4"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      e.target.value = '';
-                      if (file) extract('voice', file);
-                    }}
-                  />
-                </label>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setShowMedia(false)}
-                className="ml-auto text-[12px] font-medium text-[#75838a] hover:text-[#1a2124] cursor-pointer"
-              >
-                Скрыть
-              </button>
-            </div>
-
             {pdfFile && (
               <div className="flex items-center gap-2 text-sm">
                 <label>Страница PDF <input aria-label="Страница PDF" type="number" min={1}
@@ -1097,7 +1087,6 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
             )}
             {recognized && (
               <details
-                open
                 className="max-h-24 overflow-auto rounded-[10px] bg-[#f4f8f9] p-2 text-[12px] text-[#546269]"
               >
                 <summary className="cursor-pointer font-medium">
@@ -1154,85 +1143,170 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
             </button>
           </div>
         ) : (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              send(input);
-            }}
-            className="flex shrink-0 items-center gap-1.5 border-t border-[#d6e7ea] bg-white px-2.5 pt-2.5 pb-[max(12px,env(safe-area-inset-bottom))]"
-          >
-            <button
-              type="button"
-              disabled={!session || busy}
-              aria-label="Прикрепить файл или фото"
-              onClick={() => setShowMedia(!showMedia)}
-              className={iconBtnClass}
+          <div className="relative shrink-0">
+            {showMedia && (
+              <>
+                <div
+                  className="fixed inset-0 z-20"
+                  onClick={() => setShowMedia(false)}
+                />
+                <div
+                  role="menu"
+                  aria-label="Вложения"
+                  className="absolute left-2.5 bottom-full mb-2 z-30 w-[196px] rounded-[16px] bg-white text-[#1a2124] shadow-[0_10px_28px_rgba(11,92,102,0.18)] border border-[#d6e7ea] py-1.5"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={openLiveCamera}
+                    disabled={busy || recording}
+                    className="w-full px-3.5 py-2.5 flex items-center gap-3 text-[14px] font-medium hover:bg-[#eef6f7] active:bg-[#e1eff1] transition text-left cursor-pointer disabled:opacity-50"
+                  >
+                    <span className="w-8 h-8 rounded-full bg-[#eef6f7] text-[#087481] flex items-center justify-center shrink-0">
+                      <Camera className="size-[17px]" />
+                    </span>
+                    <span>Камера</span>
+                  </button>
+
+                  <label
+                    role="menuitem"
+                    className="relative w-full px-3.5 py-2.5 flex items-center gap-3 text-[14px] font-medium hover:bg-[#eef6f7] active:bg-[#e1eff1] transition text-left cursor-pointer"
+                  >
+                    <span className="w-8 h-8 rounded-full bg-[#eef6f7] text-[#087481] flex items-center justify-center shrink-0">
+                      <FileText className="size-[17px]" />
+                    </span>
+                    <span>Файл</span>
+                    <input
+                      type="file"
+                      aria-label="Выбрать файл"
+                      className="absolute inset-0 w-full opacity-0 cursor-pointer"
+                      disabled={busy || recording}
+                      accept=".pdf,application/pdf,image/jpeg,image/png,image/heic,image/heif,.heic,.heif,audio/*,.m4a,.mp4"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        setShowMedia(false);
+                        if (!file) return;
+                        const isAudio =
+                          file.type.startsWith('audio/') || /\.(m4a|mp3|wav|ogg|webm|mp4)$/i.test(file.name);
+                        extract(isAudio ? 'voice' : 'photo', file);
+                      }}
+                    />
+                  </label>
+                </div>
+              </>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                send(input);
+              }}
+              className="flex items-center gap-1.5 border-t border-[#d6e7ea] bg-white px-2.5 pt-2.5 pb-[max(12px,env(safe-area-inset-bottom))]"
             >
-              <Paperclip size={18} />
-            </button>
-
-            <input
-              aria-label="Сообщение"
-              placeholder="Спросите ИИ-ассистента…"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              disabled={!session}
-              maxLength={1500}
-              className="min-w-0 flex-1 h-[42px] rounded-full bg-[#eef6f7] px-3.5 text-[14px] text-[#1a2124] placeholder:text-[#7f8e94] focus:outline-none focus:ring-2 focus:ring-[#087481]/30"
-            />
-
-            {voiceEnabled && (
               <button
                 type="button"
                 disabled={!session || busy}
-                aria-label="Голосовой ввод"
-                onClick={startRecording}
+                aria-label="Прикрепить файл или фото"
+                onClick={() => setShowMedia(!showMedia)}
                 className={iconBtnClass}
               >
-                <Mic size={18} />
+                <Paperclip size={18} />
               </button>
-            )}
 
-            <button
-              type="submit"
-              aria-label="Отправить"
-              disabled={!session || !input.trim() || busy}
-              className="grid w-[42px] h-[42px] shrink-0 place-items-center rounded-full bg-[#087481] text-white disabled:opacity-50 active:scale-95 transition cursor-pointer"
-            >
-              <Send size={17} />
-            </button>
-          </form>
+              <input
+                aria-label="Сообщение"
+                placeholder="Спросите ИИ-ассистента…"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                disabled={!session}
+                maxLength={1500}
+                className="min-w-0 flex-1 h-[42px] rounded-full bg-[#eef6f7] px-3.5 text-[14px] text-[#1a2124] placeholder:text-[#7f8e94] focus:outline-none focus:ring-2 focus:ring-[#087481]/30"
+              />
+
+              {voiceEnabled && (
+                <button
+                  type="button"
+                  disabled={!session || busy}
+                  aria-label="Голосовой ввод"
+                  onClick={startRecording}
+                  className={iconBtnClass}
+                >
+                  <Mic size={18} />
+                </button>
+              )}
+
+              <button
+                type="submit"
+                aria-label="Отправить"
+                disabled={!session || !input.trim() || busy}
+                className="grid w-[42px] h-[42px] shrink-0 place-items-center rounded-full bg-[#087481] text-white disabled:opacity-50 active:scale-95 transition cursor-pointer"
+              >
+                <Send size={17} />
+              </button>
+            </form>
+          </div>
         )}
 
-        {/* Live Camera Overlay */}
+        {/* Minimalist Live Camera Overlay (with Zoom Slider & Tap-to-Focus) */}
         {cameraOpen && (
-          <div className="absolute inset-0 z-30 bg-black flex flex-col justify-between">
-            <div className="p-4 flex items-center justify-between text-white">
-              <span className="text-[15px] font-medium">Фото реквизитов</span>
+          <div className="absolute inset-0 z-30 bg-black flex flex-col">
+            <div className="shrink-0 flex items-center justify-end p-3 bg-black/70">
               <button
                 type="button"
                 onClick={stopCamera}
-                className="w-9 h-9 rounded-full bg-white/15 flex items-center justify-center cursor-pointer"
+                aria-label="Закрыть камеру"
+                className="w-9 h-9 rounded-full bg-white/15 text-white flex items-center justify-center hover:bg-white/25 transition cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="flex-1 flex items-center justify-center overflow-hidden">
+
+            <div
+              onClick={handleTapFocus}
+              className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden cursor-crosshair"
+            >
               <video
                 ref={camVideoRef}
                 autoPlay
                 playsInline
                 muted
-                className="w-full h-full object-cover"
+                style={{ transform: `scale(${camZoom})` }}
+                className="w-full h-full object-cover transition-transform duration-150 ease-out"
               />
+              {focusPoint && (
+                <div
+                  key={focusPoint.key}
+                  style={{ left: focusPoint.x - 24, top: focusPoint.y - 24 }}
+                  className="pointer-events-none absolute w-12 h-12 rounded-full border border-[#fbbf24] animate-ping"
+                />
+              )}
             </div>
-            <div className="p-6 flex items-center justify-center bg-black/70">
+
+            <div className="shrink-0 px-6 pt-3 pb-[max(24px,env(safe-area-inset-bottom))] flex flex-col items-center gap-3.5 bg-black/80">
+              <div className="w-full max-w-[240px] flex items-center gap-2.5">
+                <span className="text-[11px] font-medium text-white/75 w-6 text-right">1x</span>
+                <input
+                  type="range"
+                  aria-label="Масштаб камеры"
+                  min={1}
+                  max={3}
+                  step={0.1}
+                  value={camZoom}
+                  onChange={(e) => applyZoom(Number(e.target.value))}
+                  className="flex-1 accent-[#087481] cursor-pointer"
+                />
+                <span className="text-[11px] font-medium text-white/75 w-8">{camZoom.toFixed(1)}x</span>
+              </div>
+
               <button
                 type="button"
                 onClick={capturePhoto}
                 aria-label="Снять фото"
-                className="w-16 h-16 rounded-full border-4 border-white bg-[#087481] active:scale-95 transition cursor-pointer"
-              />
+                className="w-[64px] h-[64px] rounded-full border-[3px] border-white p-1 flex items-center justify-center active:scale-95 transition cursor-pointer"
+              >
+                <span className="w-full h-full rounded-full bg-white" />
+              </button>
             </div>
           </div>
         )}

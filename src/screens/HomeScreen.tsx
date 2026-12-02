@@ -51,18 +51,30 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [quickModal, setQuickModal] = useState<
     'cards' | 'requisites' | 'statement' | 'restrictions' | 'notifications' | 'messages' | null
   >(null);
+  const [notificationsRead, setNotificationsRead] = useState(
+    () => localStorage.getItem('sber_notifications_read') === '1'
+  );
+  const [messagesRead, setMessagesRead] = useState(
+    () => localStorage.getItem('sber_messages_read') === '1'
+  );
+  const [txSort, setTxSort] = useState<'none' | 'asc' | 'desc'>('none');
 
   const currentAccount = accounts[accountIndex] || accounts[0];
   const pendingDocsCount = documents.filter((d) => d.status === 'На подпись').length;
 
   const filteredTransactions = useMemo(() => {
-    const byAcc = transactions.filter((t) =>
+    let list = transactions.filter((t) =>
       currentAccount ? t.accountId === currentAccount.id || accountIndex === 0 : true
     );
-    if (txFilter === 'in') return byAcc.filter((t) => t.direction === 'in');
-    if (txFilter === 'out') return byAcc.filter((t) => t.direction === 'out');
-    return byAcc;
-  }, [transactions, currentAccount, accountIndex, txFilter]);
+    if (txFilter === 'in') list = list.filter((t) => t.direction === 'in');
+    if (txFilter === 'out') list = list.filter((t) => t.direction === 'out');
+    if (txSort === 'asc') {
+      list = [...list].sort((a, b) => a.amount - b.amount);
+    } else if (txSort === 'desc') {
+      list = [...list].sort((a, b) => b.amount - a.amount);
+    }
+    return list;
+  }, [transactions, currentAccount, accountIndex, txFilter, txSort]);
 
   const groupedByDate = useMemo(() => {
     const map = new Map<string, Transaction[]>();
@@ -103,18 +115,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         />
 
         {/* Top App Bar */}
-        <div className="relative z-10 flex items-center justify-between px-1 py-1.5">
+        <div className="relative z-10 flex items-center justify-between px-1 py-2">
           <button
             type="button"
             onClick={() => setCompanyModalOpen(true)}
-            className="flex items-center gap-2 min-w-0 max-w-[230px] active:opacity-80 transition cursor-pointer"
+            className="flex items-center gap-2.5 min-w-0 max-w-[260px] active:opacity-80 transition cursor-pointer"
           >
             <img
               src="/assets/figma/27e65.svg"
               alt=""
-              className="w-8 h-8 rounded-full shrink-0"
+              className="w-9 h-9 rounded-full shrink-0"
             />
-            <span className="text-[13px] font-medium truncate">
+            <span className="text-[15px] font-medium truncate">
               {activeCompany.shortName}
             </span>
             <img
@@ -129,75 +141,81 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               type="button"
               onClick={() => onNavigateTab('info')}
               aria-label="Настройки"
-              className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-white/10 active:scale-95 transition cursor-pointer"
+              className="w-10 h-10 rounded-full flex items-center justify-center hover:bg-white/10 active:scale-95 transition cursor-pointer"
             >
               <img src="/assets/figma/8f6fd.svg" alt="" className="w-6 h-6" />
             </button>
             <button
               type="button"
-              onClick={() => setQuickModal('notifications')}
+              onClick={() => {
+                setQuickModal('notifications');
+                setNotificationsRead(true);
+                localStorage.setItem('sber_notifications_read', '1');
+              }}
               aria-label="Уведомления"
-              className="relative w-9 h-9 rounded-full flex items-center justify-center hover:bg-white/10 active:scale-95 transition cursor-pointer"
+              className="relative w-10 h-10 rounded-full flex items-center justify-center hover:bg-white/10 active:scale-95 transition cursor-pointer"
             >
               <img src="/assets/figma/dc5e8.svg" alt="" className="w-6 h-6" />
-              <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#ef4444]" />
+              {!notificationsRead && (
+                <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-[#ef4444]" />
+              )}
             </button>
           </div>
         </div>
 
         {/* Account Carousel Info */}
         {currentAccount && (
-          <div className="relative z-10 mt-5 text-center px-2">
-            <div className="flex items-center justify-center gap-2">
+          <div className="relative z-10 mt-6 text-center px-2">
+            <div className="flex items-center justify-center gap-2.5">
               <button
                 type="button"
                 aria-label="Предыдущий счет"
                 onClick={() =>
                   setAccountIndex((i) => (i - 1 + accounts.length) % accounts.length)
                 }
-                className="p-1 rounded-full hover:bg-white/10 text-white/75 cursor-pointer"
+                className="p-1.5 rounded-full hover:bg-white/10 text-white/80 cursor-pointer"
               >
-                <ChevronLeft className="w-4 h-4" />
+                <ChevronLeft className="w-5 h-5" />
               </button>
-              <p className="text-[13px] font-medium text-white/95">
+              <p className="text-[15px] font-medium text-white/95">
                 {currentAccount.type}
               </p>
               <button
                 type="button"
                 aria-label="Следующий счет"
                 onClick={() => setAccountIndex((i) => (i + 1) % accounts.length)}
-                className="p-1 rounded-full hover:bg-white/10 text-white/75 cursor-pointer"
+                className="p-1.5 rounded-full hover:bg-white/10 text-white/80 cursor-pointer"
               >
-                <ChevronRight className="w-4 h-4" />
+                <ChevronRight className="w-5 h-5" />
               </button>
             </div>
 
-            <p className="text-[12px] text-white/75 mt-0.5">
+            <p className="text-[13.5px] text-white/80 mt-0.5">
               {currentAccount.description}
             </p>
 
             <button
               type="button"
               onClick={handleCopyAccount}
-              className="mt-1 inline-flex items-center justify-center gap-1.5 text-[11px] text-white/80 hover:text-white transition cursor-pointer"
+              className="mt-1.5 inline-flex items-center justify-center gap-1.5 text-[12.5px] text-white/85 hover:text-white transition cursor-pointer"
             >
               <span className="tracking-[0.2px]">{currentAccount.number}</span>
               {copied ? (
-                <Check className="w-3.5 h-3.5 text-[#34d399]" />
+                <Check className="w-4 h-4 text-[#34d399]" />
               ) : (
                 <img
                   src="/assets/figma/40764.svg"
                   alt="Копировать"
-                  className="w-3.5 h-3.5"
+                  className="w-4 h-4"
                 />
               )}
             </button>
 
-            <div className="mt-4 flex items-baseline justify-center gap-1.5">
-              <span className="text-[28px] font-bold tracking-[-0.5px] leading-none">
+            <div className="mt-5 flex items-baseline justify-center gap-2">
+              <span className="text-[34px] font-bold tracking-[-0.5px] leading-none">
                 {formatMoney(currentAccount.balance)}
               </span>
-              <span className="text-[16px] font-medium text-white/85">
+              <span className="text-[18px] font-medium text-white/85">
                 {currentAccount.currency}
               </span>
             </div>
@@ -205,47 +223,47 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         )}
 
         {/* 4 Quick Actions */}
-        <div className="relative z-10 mt-6 grid grid-cols-4 gap-1.5 px-1">
+        <div className="relative z-10 mt-7 grid grid-cols-4 gap-2 px-1">
           <button
             type="button"
             onClick={() => setQuickModal('cards')}
-            className="flex flex-col items-center py-2 rounded-[12px] bg-white/10 border border-white/10 hover:bg-white/15 active:scale-95 transition cursor-pointer"
+            className="flex flex-col items-center py-2.5 rounded-[14px] bg-white/10 border border-white/10 hover:bg-white/15 active:scale-95 transition cursor-pointer"
           >
-            <img src="/assets/figma/9d745.svg" alt="" className="w-6 h-6" />
-            <span className="text-[11px] text-white/95 mt-1.5">Карты</span>
+            <img src="/assets/figma/9d745.svg" alt="" className="w-7 h-7" />
+            <span className="text-[12px] text-white/95 mt-1.5">Карты</span>
           </button>
           <button
             type="button"
             onClick={() => setQuickModal('requisites')}
-            className="flex flex-col items-center py-2 rounded-[12px] bg-white/10 border border-white/10 hover:bg-white/15 active:scale-95 transition cursor-pointer"
+            className="flex flex-col items-center py-2.5 rounded-[14px] bg-white/10 border border-white/10 hover:bg-white/15 active:scale-95 transition cursor-pointer"
           >
-            <img src="/assets/figma/a572e.svg" alt="" className="w-6 h-6" />
-            <span className="text-[11px] text-white/95 mt-1.5">Реквизиты</span>
+            <img src="/assets/figma/a572e.svg" alt="" className="w-7 h-7" />
+            <span className="text-[12px] text-white/95 mt-1.5">Реквизиты</span>
           </button>
           <button
             type="button"
             onClick={() => setQuickModal('statement')}
-            className="flex flex-col items-center py-2 rounded-[12px] bg-white/10 border border-white/10 hover:bg-white/15 active:scale-95 transition cursor-pointer"
+            className="flex flex-col items-center py-2.5 rounded-[14px] bg-white/10 border border-white/10 hover:bg-white/15 active:scale-95 transition cursor-pointer"
           >
-            <img src="/assets/figma/a93f8.svg" alt="" className="w-6 h-6" />
-            <span className="text-[11px] text-white/95 mt-1.5">Выписка</span>
+            <img src="/assets/figma/a93f8.svg" alt="" className="w-7 h-7" />
+            <span className="text-[12px] text-white/95 mt-1.5">Выписка</span>
           </button>
           <button
             type="button"
             onClick={() => setQuickModal('restrictions')}
-            className="relative flex flex-col items-center py-2 rounded-[12px] bg-white/10 border border-white/10 hover:bg-white/15 active:scale-95 transition cursor-pointer"
+            className="relative flex flex-col items-center py-2.5 rounded-[14px] bg-white/10 border border-white/10 hover:bg-white/15 active:scale-95 transition cursor-pointer"
           >
             <div className="relative">
-              <img src="/assets/figma/b49da.svg" alt="" className="w-6 h-6" />
+              <img src="/assets/figma/b49da.svg" alt="" className="w-7 h-7" />
               {currentAccount?.hasRestriction && (
                 <img
                   src="/assets/figma/6f825.svg"
                   alt=""
-                  className="w-2 h-2 absolute -top-0.5 -right-0.5"
+                  className="w-2.5 h-2.5 absolute -top-0.5 -right-0.5"
                 />
               )}
             </div>
-            <span className="text-[11px] text-white/95 mt-1.5">Огранич-я</span>
+            <span className="text-[12px] text-white/95 mt-1.5">Огранич-я</span>
           </button>
         </div>
 
@@ -266,20 +284,20 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       </div>
 
       {/* Main Content Overlapping Curved Area */}
-      <div className="relative z-10 -mt-3 rounded-t-[20px] sber-page-bg pt-3 px-2 space-y-3">
+      <div className="relative z-10 -mt-3 rounded-t-[22px] sber-page-bg pt-3.5 px-2.5 space-y-3.5">
         {/* 2 Summary Cards: На подпись / Переписка */}
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-2 gap-2.5">
           <button
             type="button"
             onClick={() => onNavigateTab('documents')}
-            className="bg-white rounded-[16px] p-3 flex items-center gap-2.5 shadow-[0_2px_10px_rgba(11,92,102,0.06)] active:scale-[0.98] transition text-left cursor-pointer"
+            className="bg-white rounded-[18px] p-3.5 flex items-center gap-3 shadow-[0_2px_10px_rgba(11,92,102,0.06)] active:scale-[0.98] transition text-left cursor-pointer"
           >
-            <img src="/assets/figma/0e357.svg" alt="" className="w-8 h-8 shrink-0" />
+            <img src="/assets/figma/0e357.svg" alt="" className="w-9 h-9 shrink-0" />
             <div className="min-w-0">
-              <p className="text-[14px] font-medium text-[#1a2124] leading-tight">
+              <p className="text-[15px] font-medium text-[#1a2124] leading-tight">
                 На подпись
               </p>
-              <p className="text-[12px] text-[#75838a] mt-0.5">
+              <p className="text-[13px] text-[#75838a] mt-0.5">
                 Новых: {pendingDocsCount}
               </p>
             </div>
@@ -287,68 +305,94 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
           <button
             type="button"
-            onClick={() => setQuickModal('messages')}
-            className="bg-white rounded-[16px] p-3 flex items-center gap-2.5 shadow-[0_2px_10px_rgba(11,92,102,0.06)] active:scale-[0.98] transition text-left cursor-pointer"
+            onClick={() => {
+              setQuickModal('messages');
+              setMessagesRead(true);
+              localStorage.setItem('sber_messages_read', '1');
+            }}
+            className="bg-white rounded-[18px] p-3.5 flex items-center gap-3 shadow-[0_2px_10px_rgba(11,92,102,0.06)] active:scale-[0.98] transition text-left cursor-pointer"
           >
-            <img src="/assets/figma/22308.svg" alt="" className="w-8 h-8 shrink-0" />
+            <img src="/assets/figma/22308.svg" alt="" className="w-9 h-9 shrink-0" />
             <div className="min-w-0">
-              <p className="text-[14px] font-medium text-[#1a2124] leading-tight">
+              <p className="text-[15px] font-medium text-[#1a2124] leading-tight">
                 Переписка
               </p>
-              <p className="text-[12px] text-[#75838a] mt-0.5">Новых: 12</p>
+              <p className="text-[13px] text-[#75838a] mt-0.5">
+                Новых: {messagesRead ? 0 : 12}
+              </p>
             </div>
           </button>
         </div>
 
-        {/* Stories / Banners */}
-        <div className="flex gap-2.5 overflow-x-auto no-scrollbar py-1">
+        {/* Stories / Banners (Figma Card_banner story 1:1615) */}
+        <div className="flex gap-3 overflow-x-auto no-scrollbar py-1.5">
           {STORY_BANNERS.map((st) => (
             <button
               key={st.id}
               type="button"
               onClick={() => setActiveStory(st)}
-              style={{ background: st.gradient }}
-              className="relative shrink-0 w-[100px] h-[100px] rounded-[16px] p-2.5 text-left text-white overflow-hidden shadow-sm active:scale-95 transition cursor-pointer"
+              style={{ borderColor: st.borderColor || '#1d6b88' }}
+              className="relative shrink-0 w-[116px] h-[116px] rounded-[22px] border p-[4px] active:scale-95 transition cursor-pointer bg-transparent"
             >
-              <p className="relative z-10 text-[11px] font-semibold leading-[13px]">
-                {st.title}
-              </p>
-              <img
-                src={st.image}
-                alt={st.title}
-                className="absolute -right-2 -bottom-2 w-[74px] h-[54px] object-contain pointer-events-none"
-              />
+              <div
+                style={{ background: st.gradient }}
+                className="relative w-full h-full rounded-[17px] overflow-hidden p-2 text-left text-white"
+              >
+                <p className="relative z-10 text-[12.5px] font-medium leading-[14.5px] tracking-[-0.4px] pr-1">
+                  {st.title}
+                </p>
+                <div className="absolute right-0 bottom-0 w-[74px] h-[74px] overflow-hidden pointer-events-none">
+                  <img
+                    src={st.image}
+                    alt={st.title}
+                    className="absolute right-[-28px] bottom-0 w-[104px] h-[74px] max-w-none object-cover"
+                  />
+                </div>
+              </div>
             </button>
           ))}
         </div>
 
         {/* ОПЕРАЦИИ ПО СЧЕТАМ */}
-        <div className="bg-white rounded-[18px] p-3 shadow-[0_2px_10px_rgba(11,92,102,0.06)]">
+        <div className="bg-white rounded-[20px] p-3.5 shadow-[0_2px_10px_rgba(11,92,102,0.06)]">
           <div className="flex items-start justify-between">
             <div className="flex items-start gap-2">
               <img
                 src="/assets/figma/0ff68.svg"
                 alt=""
-                className="w-4 h-4 mt-0.5"
+                className="w-5 h-5 mt-0.5"
               />
               <div>
-                <h2 className="text-[12px] font-semibold tracking-[0.3px] text-[#1a2124] uppercase">
+                <h2 className="text-[13px] font-semibold tracking-[0.3px] text-[#1a2124] uppercase">
                   ОПЕРАЦИИ ПО СЧЕТАМ
                 </h2>
-                <p className="text-[12px] text-[#75838a]">За все время</p>
+                <p className="text-[13px] text-[#75838a]">
+                  {txSort === 'asc'
+                    ? 'Сортировка: по возрастанию'
+                    : txSort === 'desc'
+                    ? 'Сортировка: по убыванию'
+                    : 'За все время'}
+                </p>
               </div>
             </div>
             <button
               type="button"
               onClick={() =>
-                setTxFilter((prev) =>
-                  prev === 'all' ? 'in' : prev === 'in' ? 'out' : 'all'
+                setTxSort((prev) =>
+                  prev === 'none' ? 'asc' : prev === 'asc' ? 'desc' : 'none'
                 )
               }
-              aria-label="Фильтр операций"
-              className="w-8 h-8 rounded-full hover:bg-[#f2f6f7] flex items-center justify-center cursor-pointer"
+              aria-label="Сортировка операций"
+              className={`relative w-9 h-9 rounded-full flex items-center justify-center cursor-pointer transition ${
+                txSort !== 'none' ? 'bg-[#e6f4f6]' : 'hover:bg-[#f2f6f7]'
+              }`}
             >
               <img src="/assets/figma/c52a0.svg" alt="" className="w-5 h-5" />
+              {txSort !== 'none' && (
+                <span className="absolute -bottom-0.5 -right-0.5 text-[10px] font-bold text-[#087481] bg-white rounded-full px-1 shadow-2xs">
+                  {txSort === 'asc' ? '↑' : '↓'}
+                </span>
+              )}
             </button>
           </div>
 
@@ -431,12 +475,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       </div>
 
       {/* Floating AI Chat Button (FAB) */}
-      <div className="fixed bottom-[78px] left-1/2 -translate-x-1/2 w-full max-w-[420px] pointer-events-none z-30 flex justify-end px-4">
+      <div className="fixed bottom-[84px] left-1/2 -translate-x-1/2 w-full max-w-[420px] pointer-events-none z-30 flex justify-end px-4">
         <button
           type="button"
           onClick={onOpenAiChat}
           aria-label="Открыть ИИ-ассистента"
-          className="pointer-events-auto w-[62px] h-[62px] rounded-full bg-white/90 backdrop-blur-md border border-[#087481]/20 shadow-[0_6px_20px_rgba(11,92,102,0.22)] flex items-center justify-center hover:scale-105 active:scale-95 transition cursor-pointer"
+          className="pointer-events-auto w-[68px] h-[68px] rounded-full bg-white/90 backdrop-blur-md border border-[#087481]/20 shadow-[0_6px_20px_rgba(11,92,102,0.22)] flex items-center justify-center hover:scale-105 active:scale-95 transition cursor-pointer"
         >
           <img
             src="/assets/figma/4343f.svg"
