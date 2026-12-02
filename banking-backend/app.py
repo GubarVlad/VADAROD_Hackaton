@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Optional, Literal
 
-from bank import ACCOUNT, AMOUNT, DATE, PURPOSE, RECIPIENT, ROOT, TOKEN, attrs, bank, db, doc_date, minor, money, payload, save
+from bank import ACCOUNT, AMOUNT, DATE, PURPOSE, RECIPIENT, ROOT, TOKEN, attrs, bank, credit_internal_recipient, db, doc_date, minor, money, payload, save
 
 from intent_provider import load_intent_provider
 from risk_engine import RiskAssessment, assess_risk, match_counterparties, validate_iban, validate_unp
@@ -377,7 +377,8 @@ def finish(request, ctx, reply, pending=None, remember=True):
 
 
 def explicit_amount(text, proposed):
-    normalized = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))", "",text).replace(",",".")
+    masked = re.sub(r"\bBY\d{2}[A-Z0-9]{10,28}\b", " ", text, flags=re.I)
+    normalized = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))", "", masked).replace(",", ".")
     cleaned_prop = re.sub(r"\s*(?:byn|руб(?:лей|ля|ль)?|р\.?)\s*$", "", str(proposed or ""), flags=re.I)
     amount = cleaned_prop.replace(" ","").replace(",",".")
     if re.fullmatch(r"\d+(?:\.\d+)?",amount) and re.search(
@@ -392,6 +393,7 @@ class DraftEdit(BaseModel):
     purpose: str = Field(min_length=1,max_length=250)
     previous_account: str
     previous_purpose: str
+    amount: Optional[str] = None
 
 
 @app.post("/v1/sessions/{ident}/drafts/{draft_id}/edit", response_model=DraftView)
@@ -423,14 +425,21 @@ def edit_draft(request: Request, ident: str, draft_id: str, body: DraftEdit):
         if old["recipient_account"] != account:
             values.pop("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER",None)
             values.pop("COMMON_COLUMNS_CONTRAGENT_BANK_BIC",None)
+        if body.amount is not None and body.amount.strip():
+            try:
+                new_amt_minor = minor(body.amount.strip())
+            except (ArithmeticError, ValueError) as exc:
+                raise HTTPException(422, "Укажите положительную сумму в BYN с точностью до копейки.") from exc
+            values[AMOUNT] = money(new_amt_minor)
         values.update({"COMMON_COLUMNS_CONTRAGENT_ACCOUNT":account,PURPOSE:purpose})
         doc["attributes"] = [{"enumName":k,"value":v} for k,v in values.items()]
         save(conn,ctx["client"],doc)
-        warning = "Проверьте счёт получателя и назначение перед переводом."
+        cur_safety = conn.execute("SELECT warning FROM draft_safety WHERE draft=?", (draft_id,)).fetchone()
+        warning = "Проверьте счёт получателя и назначение перед переводом." if old["recipient_account"] != account else (cur_safety[0] if cur_safety else "")
         conn.execute("UPDATE approvals SET snapshot=?,decision=NULL WHERE public_id=?",(json.dumps(doc["attributes"]),draft_id))
         conn.execute("UPDATE draft_safety SET warning=?,reviewed=0 WHERE draft=?",(warning,draft_id))
         conn.execute("DELETE FROM payment_sms WHERE draft=?",(draft_id,))
-    return DraftView(**view(doc),draft_id=draft_id,recipient_warning=warning)
+    return DraftView(**view(doc),draft_id=draft_id,recipient_warning=warning or None)
 
 
 @app.get("/v1/sessions/{ident}/history")
@@ -555,6 +564,62 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                 warning = conn.execute("SELECT warning FROM draft_safety WHERE draft=?",(key,)).fetchone()[0]
                 return reply("confirmation_required","Открыт последний сохранённый черновик.",draft=DraftView(**view(doc),draft_id=key,recipient_warning=warning))
         return reply("answer","Для выбранного счёта сохранённых черновиков нет.")
+    change_amt_m = re.fullmatch(
+        r"(?:пожалуйста[, ]+)?(?:измени(?:ть)?|поменя(?:й|ть)|исправ(?:ь|ить)|обнови(?:ть)?|постав(?:ь|ить)|сдела(?:й|ть))"
+        r"(?:\s+(?:сумм[уы]|плат[её]ж|черновик))?\s+(?:на|в|до)\s+(\d+(?:[.,]\d{1,2})?)(?:\s*(?:byn|руб(?:лей|ля|ль|\.)?))?[.! ]*",
+        lower,
+    )
+    if change_amt_m:
+        try:
+            new_amt_minor = minor(change_amt_m[1])
+        except (ArithmeticError, ValueError):
+            return finish(request, ctx, reply("clarification", "Укажите положительную сумму в BYN с точностью до копейки."))
+        updated_reply = None
+        with db(request) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            arow = conn.execute(
+                "SELECT public_id, document FROM approvals WHERE session=? AND client=? AND coalesce(decision,'')='' ORDER BY rowid DESC LIMIT 1",
+                (ident, ctx["client"]),
+            ).fetchone()
+            if arow:
+                doc = payload(conn, "documents", ctx["client"], arow["document"])
+                if doc["status"]["name"] == "Черновик" and attrs(doc).get(ACCOUNT) == ctx["account"]:
+                    bal_row = conn.execute("SELECT balance FROM accounts WHERE client=? AND number=?", (ctx["client"], ctx["account"])).fetchone()
+                    bal_minor = bal_row[0] if bal_row else 0
+                    allowed_h, lim_minor, _, allow_pay = current_settings(request, ctx)
+                    safety_row = conn.execute("SELECT warning FROM draft_safety WHERE draft=?", (arow["public_id"],)).fetchone()
+                    cur_warn = safety_row[0] if safety_row else ""
+                    new_risk = assess_risk(
+                        amount_minor=new_amt_minor,
+                        balance_minor=bal_minor,
+                        limit_minor=lim_minor,
+                        allow_payments=allow_pay,
+                        allow_history=allowed_h,
+                        known_in_history=not bool(cur_warn),
+                        matched_in_directory=not bool(cur_warn),
+                        match_type="exact",
+                    )
+                    if new_risk.level == "RED":
+                        updated_reply = reply("error", new_risk.block_reason or "Сумма превышает допустимый лимит или остаток.", risk_assessment=new_risk)
+                    else:
+                        values = attrs(doc)
+                        values[AMOUNT] = money(new_amt_minor)
+                        doc["attributes"] = [{"enumName": k, "value": v} for k, v in values.items()]
+                        save(conn, ctx["client"], doc)
+                        conn.execute("UPDATE approvals SET snapshot=? WHERE public_id=?", (json.dumps(doc["attributes"]), arow["public_id"]))
+                        conn.execute("DELETE FROM payment_sms WHERE draft=?", (arow["public_id"],))
+                        updated_view = DraftView(**view(doc), draft_id=arow["public_id"], recipient_warning=cur_warn or None)
+                        updated_reply = reply(
+                            "confirmation_required",
+                            f"Сумма в черновике №{doc['id']} изменена на {money(new_amt_minor)} BYN.",
+                            draft=updated_view,
+                            facts={"draft": view(doc)},
+                            steps=[f"Сумма обновлена на {money(new_amt_minor)} BYN", f"Скоринг риска: {new_risk.level}"],
+                            risk_assessment=new_risk,
+                        )
+        if updated_reply is not None:
+            return finish(request, ctx, updated_reply)
+        return finish(request, ctx, reply("clarification", "Нет активного черновика для изменения суммы. Сначала создайте черновик платежа."))
     provider = request.app.state.intent_provider
     emit_event(session_id=ident, trace_id=trace, step="user_message", status=200, detail=f"Запрос: «{text[:80]}»")
     allowed_hist, limit_minor, allowed_bal, allowed_pay = current_settings(request, ctx)
@@ -796,7 +861,7 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                     amount = minor(amount_text)
                 except (ArithmeticError,ValueError):
                     return finish(request,ctx,reply("clarification","Укажите положительную сумму в BYN с точностью до копейки."))
-            name_match = re.search(r'\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО)\s+(?:«[^»]+»|"[^"]+"|[^,;\n]+?))(?=\s*(?:[,;]|$|УНП\b|IBAN\b|БИК\b|\d+\s*BYN))',text,re.I)
+            name_match = re.search(r'\b((?:ООО|ИП|ОАО|ЗАО|ЧУП|УП|ОДО|РУП|КУП|ГП|ПУП|СООО)\s+(?:«[^»]+»|"[^"]+"|[^,;\n]+?))(?=\s*(?:[,;]|$|УНП\b|IBAN\b|БИК\b|\d+(?:[.,]\d{1,2})?\s*(?:BYN|руб|р\b|бел)|сумма\b))',text,re.I)
             bic_match = re.search(r"\b(?:БИК|BIC)\s*:?\s*([A-Z]{4}BY[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b",text,re.I)
             unique_names = {clean(m.get("name","")) for m in matches if m.get("name")}
             if len(unps)>1 or len(ibans)>1 or (len(matches)>1 and len(unique_names)>1):
@@ -816,16 +881,68 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                         "bic": m.get("bic", ""),
                     })
             cp = matches[0] if matches else {}
-            name = cp.get("name") or (name_match[1].strip() if name_match else None)
+            llm_recipient = (intent.get("recipient") or "").strip()
+            llm_rec_low = llm_recipient.casefold()
+            self_transfer_phrase = bool(re.search(r"\b(?:на|между)\s+(?:сво[йимх]|мо[йимх])(?:\s+\w+){0,2}\s+сч[её]т|между\s+своими\s+счетами", lower))
+            self_llm = llm_rec_low in {"second account", "my account", "my second account", "own account", "мой счёт", "мой счет", "свой счёт", "свой счет", "второй счёт", "второй счет", "третий счёт", "третий счет", "себе"}
+            if self_llm:
+                llm_recipient = ""
+            if llm_recipient and (re.fullmatch(r"BY\d{2}[A-Z0-9]{10,28}", llm_recipient, re.I) or llm_recipient.isdigit()):
+                llm_recipient = ""
+
+            if (self_transfer_phrase or self_llm) and not ibans:
+                with db(request) as conn:
+                    other_accs = conn.execute(
+                        "SELECT number, balance FROM accounts WHERE client=? AND number!=? ORDER BY number",
+                        (ctx["client"], ctx["account"]),
+                    ).fetchall()
+                    crow = conn.execute("SELECT payload FROM clients WHERE id=?", (ctx["client"],)).fetchone()
+                self_info = json.loads(crow[0]) if crow else {}
+                if not other_accs:
+                    return finish(request, ctx, reply("clarification", "У вас открыт только один счёт, других счетов для перевода нет."))
+                if len(other_accs) >= 2:
+                    opts = [
+                        {"label": f"Счёт ·· {row['number'][-4:]} ({money(row['balance'])} BYN)", "value": f"Переведи на счёт {row['number']} {amount_text or ''} BYN".strip()}
+                        for row in other_accs
+                    ]
+                    return finish(request, ctx, reply("clarification", "У вас открыто несколько счетов. Выберите, на какой счёт перевести:", options=opts),
+                                  {"intent": "payment", "amount": amount_text, "purpose": purpose or "Перевод между своими счетами"})
+                cp = {
+                    "counterparty_id": "SELF",
+                    "name": self_info.get("name", f"Клиент {ctx['client']}"),
+                    "unp": self_info.get("unp", ""),
+                    "account": other_accs[0]["number"],
+                    "bic": "BPSBBY2X",
+                    "last_purpose": "Перевод между своими счетами",
+                }
+                match_type = "exact"
+            elif len(ibans) == 1 and not cp:
+                target_iban = next(iter(ibans))
+                with db(request) as conn:
+                    own_acc = conn.execute("SELECT 1 FROM accounts WHERE client=? AND number=?", (ctx["client"], target_iban)).fetchone()
+                    crow = conn.execute("SELECT payload FROM clients WHERE id=?", (ctx["client"],)).fetchone() if own_acc else None
+                if own_acc:
+                    self_info = json.loads(crow[0]) if crow else {}
+                    cp = {
+                        "counterparty_id": "SELF",
+                        "name": self_info.get("name", f"Клиент {ctx['client']}"),
+                        "unp": self_info.get("unp", ""),
+                        "account": target_iban,
+                        "bic": "BPSBBY2X",
+                        "last_purpose": "Перевод между своими счетами",
+                    }
+                    match_type = "exact"
+
+            name = cp.get("name") or (name_match[1].strip() if name_match else None) or (llm_recipient or None)
             labeled = re.search(r"оплати получателю:\s*([^,]+(?:, (?!\d)[^,]+)*)",text,re.I)
             if labeled:
                 name = labeled[1].strip()
                 if not ibans:
                     cp = {}
             if name and "»" in name: name = name.split("»",1)[0]+"»"
-            unp = next(iter(unps),cp.get("unp",""))
-            account = re.sub(r"\s+", "", next(iter(ibans),cp.get("account",""))).upper()
-            bic = bic_match[1].upper() if bic_match else cp.get("bic","")
+            unp = next(iter(unps), cp.get("unp") or followup.get("unp", ""))
+            account = re.sub(r"\s+", "", next(iter(ibans), cp.get("account") or followup.get("account", ""))).upper()
+            bic = bic_match[1].upper() if bic_match else (cp.get("bic") or followup.get("bic", ""))
             if not purpose and cp.get("last_purpose"):
                 purpose = cp["last_purpose"]
             photo = json.loads(invoice["metadata"] or "{}") if invoice and invoice["requisites"] and invoice["requisites"] in text else {}
@@ -840,6 +957,7 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                 if not amount_text: missing.append("сумму в BYN")
                 return finish(request,ctx,reply("clarification","Укажите "+" и ".join(missing)+"."),
                               {"intent":"payment","amount":amount_text,"purpose":purpose,"counterparty":cp.get("counterparty_id"),
+                               "account":account,"unp":unp,"bic":bic,
                                "request_text":text,"invoice":invoice["requisites"] if invoice and invoice["requisites"] in text else None})
             if account and photo.get("route") not in {"RU","IBAN"} and not validate_iban(account):
                 return finish(request,ctx,reply("error","Некорректный формат IBAN получателя. Проверьте реквизиты.",
@@ -1110,7 +1228,10 @@ async def decision(request: Request, ident: str, draft_id: str, body: ActionIn):
         conn.execute("UPDATE approvals SET decision=? WHERE public_id=?",(body.action,draft_id))
     log(request,ident,trace,"user_"+body.action,200)
     if body.action == "cancel":
-        return finish(request,ctx,Reply(status="cancelled",message="Черновик отменён.",trace_id=trace,
+        cancel_msg = "Черновик отменён."
+        with db(request) as conn:
+            conn.execute("INSERT INTO chat_turns(session,question,answer) VALUES(?,?,?)", (ident, f"Отмена черновика №{row['document']}", cancel_msg))
+        return finish(request,ctx,Reply(status="cancelled",message=cancel_msg,trace_id=trace,
                                         steps=["Получена отмена пользователя"]))
     try:
         doc = await api(request,ctx,trace,"POST",f"/clients/{ctx['client']}/documents/{row['document']}/sign",
@@ -1124,6 +1245,8 @@ async def decision(request: Request, ident: str, draft_id: str, body: ActionIn):
         message = f"Платёж №{doc['id']} на {attrs(doc)[AMOUNT]} BYN проведён."
         if doc.get("balance_after") is not None:
             message += f" После списания на счёте осталось {doc['balance_after']} BYN."
+    with db(request) as conn:
+        conn.execute("INSERT INTO chat_turns(session,question,answer) VALUES(?,?,?)", (ident, f"Подтверждение СМС по документу №{doc['id']}", message))
     return finish(request,ctx,Reply(status="executed" if doc["status"]["name"]=="Исполнен" else "accepted",
                    message=message,trace_id=trace, options=[Option(label="Последний платёж",value="Покажи последний платёж")],
                    facts={"receipt":view(doc),"origin_trace_id":row["origin_trace"]},
@@ -1217,7 +1340,7 @@ def get_dashboard(request: Request, client_id: Optional[int] = None):
                     "id": f"tx_{v['document_id']}",
                     "accountId": v["account_number"] or (accounts[0]["id"] if accounts else ""),
                     "date": v["date"] or FIXTURE_DAY,
-                    "direction": "out",
+                    "direction": "in" if d.get("direction") == "in" else "out",
                     "amount": amt,
                     "currency": "BYN",
                     "counterparty": v["recipient"] or "Контрагент",
@@ -1272,6 +1395,7 @@ def sign_pending_docs(request: Request, client_id: int):
                     "UPDATE documents SET payload=? WHERE client=? AND id=?",
                     (json.dumps(doc, ensure_ascii=False), client_id, doc_id),
                 )
+                credit_internal_recipient(conn, client_id, fields)
     return {"ok": True}
 
 
@@ -1295,6 +1419,7 @@ def sign_single_doc(request: Request, client_id: int, doc_id: int):
                 raise HTTPException(409, "Недостаточно средств на выбранном счёте")
         doc["status"] = {"id": 17041, "name": "Исполнен"}
         save(conn, client_id, doc)
+        credit_internal_recipient(conn, client_id, fields)
     return {"ok": True, "document_id": doc_id}
 
 
@@ -1358,6 +1483,8 @@ def create_direct_payment(request: Request, body: DirectPaymentIn):
             "INSERT INTO documents VALUES(?,?,?)",
             (body.client_id, ident, json.dumps(doc, ensure_ascii=False)),
         )
+        if body.mode == "execute":
+            credit_internal_recipient(conn, body.client_id, attrs(doc))
         if body.recipient_name and body.recipient_account:
             cp_key = f"DIR-{body.recipient_unp or 'NO'}-{body.recipient_account.replace(' ', '')}"
             cp_payload = {

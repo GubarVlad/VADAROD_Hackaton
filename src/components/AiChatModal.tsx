@@ -1134,9 +1134,9 @@ export function AiChatModal({ open, onClose, onDataChanged }: Props) {
                       draft={reply.draft}
                       busy={busy}
                       outcome={outcomes[reply.draft.draft_id]}
-                      onSave={async (account, purpose) => {
+                      onSave={async (account, purpose, amount) => {
                         if (!session || !reply.draft) throw new Error('Откройте чат заново.');
-                        const updated = await banking.edit(session.session_id, reply.draft, account, purpose);
+                        const updated = await banking.edit(session.session_id, reply.draft, account, purpose, amount);
                         setMessages(list => list.map(item => item.reply?.draft?.draft_id === updated.draft_id && item.reply
                           ? { ...item, reply: { ...item.reply, draft: updated } } : item));
                         onDataChanged?.();

@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
@@ -114,6 +115,8 @@ def documents(request: Request, client: int, docType: str = "", statusId: int = 
         docs = [json.loads(row[0]) for row in conn.execute("SELECT payload FROM documents WHERE client=?", (client,))]
     selected = []
     for doc in docs:
+        if doc.get("direction") == "in":
+            continue
         date = doc_date(attrs(doc))
         if (accountNumber and attrs(doc).get(ACCOUNT) != accountNumber or docType and doc.get("docType") != docType or statusId and doc["status"]["id"] != statusId
                 or dateFrom and date < dateFrom or dateTo and date > dateTo
@@ -126,6 +129,58 @@ def documents(request: Request, client: int, docType: str = "", statusId: int = 
 def save(conn, client, doc):
     conn.execute("INSERT INTO documents VALUES(?,?,?) ON CONFLICT(client,id) DO UPDATE SET payload=excluded.payload",
                  (client,doc["id"],json.dumps(doc,ensure_ascii=False)))
+
+
+def credit_internal_recipient(conn, sender_client: int, fields: dict) -> None:
+    """Credit internal recipient account and record an incoming document if the IBAN belongs to this bank."""
+    target_account = re.sub(r"\s+", "", fields.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT") or "").upper()
+    from_account = re.sub(r"\s+", "", fields.get(ACCOUNT) or "").upper()
+    if not target_account or (target_account == from_account):
+        return
+    amount = minor(fields[AMOUNT])
+    recipient_rows = conn.execute(
+        "SELECT client FROM accounts WHERE number=?",
+        (target_account,),
+    ).fetchall()
+    if not recipient_rows:
+        return
+    recipient_client = recipient_rows[0][0]
+    if len(recipient_rows) > 1:
+        target_name = (fields.get(RECIPIENT) or "").casefold().strip()
+        target_tokens = {t for t in re.findall(r"[а-яa-z0-9]+", target_name) if len(t) >= 3 and t not in {"ооо", "оао", "зао", "руп", "чуп", "одо"}}
+        best_score = -1
+        for (cid,) in recipient_rows:
+            crow = conn.execute("SELECT payload FROM clients WHERE id=?", (cid,)).fetchone()
+            cname = (json.loads(crow[0]).get("name", "") if crow else "").casefold()
+            ctokens = {t for t in re.findall(r"[а-яa-z0-9]+", cname) if len(t) >= 3}
+            score = len(target_tokens & ctokens) * 10 + (1 if cid != sender_client else 0)
+            if score > best_score:
+                best_score = score
+                recipient_client = cid
+    conn.execute(
+        "UPDATE accounts SET balance=balance+? WHERE client=? AND number=?",
+        (amount, recipient_client, target_account),
+    )
+    sender_row = conn.execute("SELECT payload FROM clients WHERE id=?", (sender_client,)).fetchone()
+    sender_name = json.loads(sender_row[0]).get("name", f"Клиент {sender_client}") if sender_row else f"Клиент {sender_client}"
+    sender_unp = json.loads(sender_row[0]).get("unp", "") if sender_row else ""
+    next_id = (conn.execute("SELECT max(id)+1 FROM documents").fetchone()[0]) or 1
+    in_doc = {
+        "id": next_id,
+        "docType": "PAYDOCBY",
+        "direction": "in",
+        "status": {"id": STATUS["Исполнен"], "name": "Исполнен"},
+        "attributes": [
+            {"enumName": ACCOUNT, "value": target_account},
+            {"enumName": RECIPIENT, "value": sender_name},
+            {"enumName": AMOUNT, "value": money(amount)},
+            {"enumName": PURPOSE, "value": fields.get(PURPOSE) or "Поступление средств"},
+            {"enumName": DATE, "value": fields.get(DATE) or datetime.now().strftime("%d.%m.%Y")},
+            {"enumName": "COMMON_COLUMNS_CONTRAGENT_ACCOUNT", "value": from_account},
+            {"enumName": "COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER", "value": sender_unp},
+        ],
+    }
+    save(conn, recipient_client, in_doc)
 
 
 @bank.post("/clients/{client}/documents",status_code=201)
@@ -198,4 +253,5 @@ def sign(request: Request, client: int, ident: int):
         doc["balance_after"] = money(conn.execute("SELECT balance FROM accounts WHERE client=? AND number=?", (client,fields[ACCOUNT])).fetchone()[0])
         doc["status"] = {"id":STATUS["Исполнен"],"name":"Исполнен"}
         save(conn,client,doc)
+        credit_internal_recipient(conn, client, fields)
         return doc

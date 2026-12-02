@@ -149,10 +149,13 @@ export const banking = {
       message,
       simulate_bank_error,
     }),
-  edit: (session: string, draft: PaymentDraft, account: string, purpose: string) =>
+  edit: (session: string, draft: PaymentDraft, account: string, purpose: string, amount?: string) =>
     post<PaymentDraft>(`/sessions/${session}/drafts/${draft.draft_id}/edit`, {
-      recipient_account: account, purpose,
-      previous_account: draft.recipient_account || '', previous_purpose: draft.purpose || '',
+      recipient_account: account,
+      purpose,
+      previous_account: draft.recipient_account || '',
+      previous_purpose: draft.purpose || '',
+      ...(amount !== undefined ? { amount } : {}),
     }),
   sms: (session: string, draft: string) =>
     post<SmsChallenge>(`/sessions/${session}/drafts/${draft}/sms`, {}),
