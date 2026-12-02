@@ -382,10 +382,19 @@ def explicit_amount(text, proposed):
     normalized = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))", "", masked).replace(",", ".")
     cleaned_prop = re.sub(r"\s*(?:byn|руб(?:лей|ля|ль)?|р\.?)\s*$", "", str(proposed or ""), flags=re.I)
     amount = cleaned_prop.replace(" ","").replace(",",".")
-    if re.fullmatch(r"\d+(?:\.\d+)?",amount) and re.search(
-            r"(?<![\d.])"+re.escape(amount)+r"(?![\d.])",normalized):
-        return amount
-    values = re.findall(r"(?<![\d.\-−])(\d+(?:\.\d+)?)\s*(?:byn|руб(?:лей|ля|ль)?|р\b)(?!\w)",normalized,re.I)
+    if re.fullmatch(r"\d+(?:\.\d+)?", amount):
+        m = re.search(r"(?<![\d.])" + re.escape(amount) + r"(?![\d.])(?:\s+([а-яa-zё]+))?", normalized, re.I)
+        if m:
+            next_word = (m.group(1) or "").casefold()
+            allowed_next = {
+                "byn", "р", "руб", "рубля", "рублей", "рубль", "рубликов", "рублика", "бел",
+                "на", "за", "для", "в", "во", "по", "с", "со", "к", "от", "до", "через", "и",
+                "ооо", "оао", "зао", "ип", "чуп", "уп", "одо", "руп", "куп", "гп", "пуп", "сооо",
+                "без", "ндс", "назначение",
+            }
+            if not next_word or next_word in allowed_next or re.fullmatch(r"руб\w*|byn", next_word):
+                return amount
+    values = re.findall(r"(?<![\d.\-−])(\d+(?:\.\d+)?)\s*(?:byn|руб(?:лей|ля|ль|иков|ика)?|р\b)(?!\w)",normalized,re.I)
     return values[0] if len(values)==1 else ""
 
 
