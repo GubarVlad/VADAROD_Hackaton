@@ -800,8 +800,25 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         # A document selection is accepted only from candidates saved for this session.
         params = {"docType":"PAYDOCBY","limit":100,"accountNumber":ctx["account"],"statusId":17041}
         dates = {"dateFrom":intent["date_from"],"dateTo":intent["date_to"]}
-        if "ноябр" in lower:
-            dates = {"dateFrom":"2026-11-01","dateTo":"2026-11-30"}
+        month_match = re.search(
+            r"\b(январ\w*|феврал\w*|март\w*|апрел\w*|ма[йяею]\b|июн\w*|июл\w*|август\w*|сентябр\w*|октябр\w*|ноябр\w*|декабр\w*)",
+            lower,
+        )
+        if month_match:
+            m_word = month_match.group(1)
+            month_map = [
+                ("январ", 1, 31), ("феврал", 2, 28), ("март", 3, 31), ("апрел", 4, 30),
+                ("ма", 5, 31), ("июн", 6, 30), ("июл", 7, 31), ("август", 8, 31),
+                ("сентябр", 9, 30), ("октябр", 10, 31), ("ноябр", 11, 30), ("декабр", 12, 31),
+            ]
+            yr_m = re.search(r"\b(20\d{2})\b", lower)
+            yr = int(yr_m.group(1)) if yr_m else int(FIXTURE_DAY.split(".")[-1])
+            for prefix_m, m_num, m_days in month_map:
+                if m_word.startswith(prefix_m):
+                    if m_num == 2 and yr % 4 == 0 and (yr % 100 != 0 or yr % 400 == 0):
+                        m_days = 29
+                    dates = {"dateFrom": f"{yr:04d}-{m_num:02d}-01", "dateTo": f"{yr:04d}-{m_num:02d}-{m_days:02d}"}
+                    break
         for k,v in dates.items():
             if re.fullmatch(r"\d{4}-\d\d-\d\d",v):
                 params[k]=v

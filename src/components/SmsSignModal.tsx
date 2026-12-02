@@ -129,7 +129,7 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
 
       {/* Virtual Incoming SMS Push Banner */}
       {showVirtualSms && (
-        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[80] w-[calc(100%-24px)] max-w-[396px] bg-[#1f272a]/95 backdrop-blur-md text-white rounded-[18px] p-3.5 shadow-2xl border border-white/15 animate-fade-in">
+        <div className="fixed top-[max(6px,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-[80] w-[calc(100%-24px)] max-w-[396px] bg-[#1f272a]/95 backdrop-blur-md text-white rounded-[18px] p-3.5 shadow-2xl border border-white/15 animate-fade-in">
           <div className="flex items-start justify-between gap-2.5">
             <div className="flex items-start gap-2.5">
               <div className="w-9 h-9 rounded-[10px] bg-[#087481] flex items-center justify-center shrink-0 mt-0.5">

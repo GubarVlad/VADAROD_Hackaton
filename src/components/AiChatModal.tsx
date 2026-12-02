@@ -183,6 +183,28 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
     return () => clearInterval(id);
   }, [recording]);
 
+  const [vpStyle, setVpStyle] = useState<{ top: number; height: number }>();
+
+  useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      if (!vv) return;
+      setVpStyle({ top: vv.offsetTop, height: vv.height });
+    };
+    syncViewport();
+    vv?.addEventListener('resize', syncViewport);
+    vv?.addEventListener('scroll', syncViewport);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      vv?.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('scroll', syncViewport);
+      setVpStyle(undefined);
+    };
+  }, [open]);
+
   useEffect(() => {
     if (!open) {
       stopRecording(true);
@@ -642,7 +664,10 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
   const ss = String(recordSeconds % 60).padStart(2, '0');
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center">
+    <div
+      className="fixed inset-x-0 z-50 flex items-end justify-center overscroll-none"
+      style={vpStyle ? { top: vpStyle.top, height: vpStyle.height } : { top: 0, bottom: 0 }}
+    >
       <button
         type="button"
         tabIndex={-1}
@@ -654,7 +679,7 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
         role="dialog"
         aria-modal="true"
         aria-label="ИИ-Ассистент"
-        className="relative flex h-[94dvh] w-full max-w-[420px] flex-col overflow-hidden rounded-t-[24px] sber-page-bg shadow-2xl animate-sheet-up"
+        className="relative flex h-[94%] max-h-full w-full max-w-[420px] flex-col overflow-hidden rounded-t-[24px] sber-page-bg shadow-2xl animate-sheet-up"
       >
         {/* Sber Business Teal Header */}
         <header
@@ -1150,7 +1175,7 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
         )}
 
         {/* Extracted Document / Recognition Strip */}
-        {(pdfFile || recognitionHint || photoOffer || recognized) && (
+        {(pdfFile || recognitionHint || photoOffer) && (
           <section
             aria-label="Распознанные данные"
             className="shrink-0 space-y-2 border-t border-[#d6e7ea] bg-white px-3.5 py-2.5 animate-fade-in"
@@ -1173,16 +1198,6 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
                 onClick={() => send(('Создай черновик перевода. ' + input.trim()).slice(0, 1500))}>
                 Создать черновик по реквизитам
               </button>
-            )}
-            {recognized && (
-              <details
-                className="max-h-24 overflow-auto rounded-[10px] bg-[#f4f8f9] p-2 text-[12px] text-[#546269]"
-              >
-                <summary className="cursor-pointer font-medium">
-                  Распознанный текст
-                </summary>
-                <p className="whitespace-pre-wrap break-words mt-1">{recognized}</p>
-              </details>
             )}
           </section>
         )}
@@ -1400,47 +1415,48 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
           </div>
         )}
 
-        {/* Virtual SMS Confirmation Modal (same SmsSignModal as Create Payment) */}
-        <SmsSignModal
-          open={!!sms}
-          title="Подтверждение по СМС"
-          description="Введите одноразовый СМС-код из уведомления для подписания и отправки платежа."
-          serverCode={sms?.code}
-          onResendRequest={async () => {
-            if (!session || !sms) return '';
-            const challenge = await banking.sms(session.session_id, sms.draftId);
-            setSms({ ...sms, code: challenge.demo_code });
-            return challenge.demo_code;
-          }}
-          onClose={() => {
-            setSms(undefined);
-            setError('');
-          }}
-          onConfirm={async (_enteredCode) => {
-            if (!session || !sms) return;
-            // Получаем актуальный challenge перед подписью. Это устраняет
-            // рассинхронизацию кода при повторном открытии карточки или
-            // когда старый SMS успел истечь во время проверки реквизитов.
-            const challenge = await banking.sms(session.session_id, sms.draftId);
-            const reply = await banking.decide(
-              session.session_id,
-              sms.draftId,
-              'confirm',
-              sms.reviewed,
-              challenge.demo_code
-            );
-            setSms(undefined);
-            append('assistant', reply.message, reply);
-            const status = reply.status;
-            if (status === 'executed' || status === 'accepted' || status === 'cancelled') {
-              setOutcomes((current) => ({ ...current, [sms.draftId]: status }));
-              if (status !== 'cancelled') {
-                onDataChanged?.();
-              }
-            }
-          }}
-        />
       </div>
+
+      {/* Virtual SMS Confirmation Modal (rendered outside transformed sheet so fixed top aligns to viewport) */}
+      <SmsSignModal
+        open={!!sms}
+        title="Подтверждение по СМС"
+        description="Введите одноразовый СМС-код из уведомления для подписания и отправки платежа."
+        serverCode={sms?.code}
+        onResendRequest={async () => {
+          if (!session || !sms) return '';
+          const challenge = await banking.sms(session.session_id, sms.draftId);
+          setSms({ ...sms, code: challenge.demo_code });
+          return challenge.demo_code;
+        }}
+        onClose={() => {
+          setSms(undefined);
+          setError('');
+        }}
+        onConfirm={async (_enteredCode) => {
+          if (!session || !sms) return;
+          // Получаем актуальный challenge перед подписью. Это устраняет
+          // рассинхронизацию кода при повторном открытии карточки или
+          // когда старый SMS успел истечь во время проверки реквизитов.
+          const challenge = await banking.sms(session.session_id, sms.draftId);
+          const reply = await banking.decide(
+            session.session_id,
+            sms.draftId,
+            'confirm',
+            sms.reviewed,
+            challenge.demo_code
+          );
+          setSms(undefined);
+          append('assistant', reply.message, reply);
+          const status = reply.status;
+          if (status === 'executed' || status === 'accepted' || status === 'cancelled') {
+            setOutcomes((current) => ({ ...current, [sms.draftId]: status }));
+            if (status !== 'cancelled') {
+              onDataChanged?.();
+            }
+          }
+        }}
+      />
     </div>
   );
 }
