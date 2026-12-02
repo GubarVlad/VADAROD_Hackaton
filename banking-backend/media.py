@@ -249,7 +249,11 @@ async def recognize(request: Request, session_id: str = "", page: int = 1):
     from layout_ocr import recipient_layout, blue_form_image, russian_card, foreign_iban_card
     metadata = {}
     notice = ""
-    binary = os.environ.get("TESSERACT_CMD") or shutil.which("tesseract")
+    binary = (
+        os.environ.get("TESSERACT_CMD")
+        or shutil.which("tesseract")
+        or ("/opt/homebrew/bin/tesseract" if Path("/opt/homebrew/bin/tesseract").exists() else None)
+    )
     if not binary:
         raise HTTPException(503,"Установите Tesseract 5 на сервер или запустите backend в Docker.")
     if session_id:
