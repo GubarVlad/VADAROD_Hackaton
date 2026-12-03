@@ -2,10 +2,12 @@ import asyncio
 import json
 import time
 from collections import deque
+from contextvars import ContextVar
 from typing import Any, Optional
 
 EVENT_BUFFER: deque[dict[str, Any]] = deque(maxlen=120)
 SUBSCRIBERS: set[asyncio.Queue[dict[str, Any]]] = set()
+PHONE_CONTEXT: ContextVar[str] = ContextVar("phone_id", default="")
 
 STEP_TO_NODE = {
     "user_message": ("user_ui", "Web / Mobile Chat UI", "Входящий запрос пользователя"),
@@ -45,15 +47,18 @@ def emit_event(
     duration_ms: int = 0,
     detail: Optional[str] = None,
     risk_level: Optional[str] = None,
+    phone_id: Optional[str] = None,
 ) -> None:
     node_id, node_title, default_detail = STEP_TO_NODE.get(
         step, ("router_agent", step, step)
     )
+    resolved_phone = (phone_id if phone_id is not None else PHONE_CONTEXT.get()) or ""
     event = {
         "id": f"{int(time.time() * 1000)}_{len(EVENT_BUFFER)}",
         "timestamp": time.strftime("%H:%M:%S"),
         "session_id": session_id,
         "trace_id": trace_id,
+        "phone_id": resolved_phone,
         "step": step,
         "node_id": node_id,
         "node_title": node_title,

@@ -68,7 +68,50 @@ body {
 
 .topbar-actions {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.phone-legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 6px;
+}
+
+.phone-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: #14191c;
+  border: 1.5px solid color-mix(in srgb, var(--pcolor) 45%, transparent);
+  color: #d6e2e6;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.15s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.phone-chip .phone-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pcolor);
+}
+
+.phone-chip.pulsing {
+  border-color: var(--pcolor);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--pcolor) 35%, transparent), 0 0 12px color-mix(in srgb, var(--pcolor) 45%, transparent);
+  transform: translateY(-1px);
+}
+
+.phone-chip.selected {
+  background: color-mix(in srgb, var(--pcolor) 18%, #14191c);
+  border-color: var(--pcolor);
+  color: #ffffff;
 }
 
 .btn {
@@ -147,6 +190,38 @@ body {
 .edge-line.active {
   stroke: var(--accent);
   stroke-width: 2.5;
+}
+
+.edge-overlay {
+  fill: none;
+  stroke-linecap: round;
+  opacity: 0.9;
+  transition: opacity 0.25s ease;
+}
+
+.node-phones {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  display: flex;
+  gap: 4px;
+}
+
+.node-phone-pin {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 6px currentColor;
+}
+
+.event-phone-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
 }
 
 .plane {

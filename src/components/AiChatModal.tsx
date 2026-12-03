@@ -702,15 +702,9 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
             />
           </div>
           <div className="relative flex-1 min-w-0">
-            <h2 className="text-[17px] font-semibold leading-tight truncate">
-              Помощник СБЕР Бизнес
+            <h2 className="text-[18px] font-semibold leading-tight truncate">
+              ИИ Помощник
             </h2>
-            <p className="text-[12.5px] text-white/85 flex items-center gap-1.5 mt-0.5 truncate">
-              <span className="w-2 h-2 rounded-full bg-[#34d399] shrink-0" />
-              {session
-                ? `Счёт •• ${session.account_number.slice(-4)}`
-                : 'Подключение к БД...'}
-            </p>
           </div>
           <button
             type="button"
@@ -757,12 +751,17 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
           {showHistory && (
             <section
               aria-label="История чатов"
-              className="mb-3 space-y-2 rounded-[16px] border border-[#d6e7ea] bg-white p-3.5 shadow-xs animate-fade-in"
+              className="mb-3.5 space-y-3 rounded-[20px] border border-[#cde1e4] bg-white p-4 shadow-[0_6px_24px_rgba(11,92,102,0.08)] animate-fade-in"
             >
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-[13px] font-semibold text-[#1a2124]">
-                  История чатов
-                </h3>
+              <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#eef5f6]">
+                <div>
+                  <h3 className="text-[15px] font-bold text-[#1a2124]">
+                    История чатов
+                  </h3>
+                  <p className="text-[11.5px] text-[#75838a]">
+                    Выберите диалог или начните новый
+                  </p>
+                </div>
                 <button
                   type="button"
                   disabled={busy}
@@ -770,18 +769,18 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
                     setShowHistory(false);
                     connect();
                   }}
-                  className="inline-flex items-center gap-1 rounded-full bg-[#087481] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#06636e] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[#087481] px-3.5 py-2 text-[12.5px] font-semibold text-white shadow-xs hover:bg-[#06636e] active:scale-95 transition cursor-pointer"
                 >
-                  <Plus size={13} />
+                  <Plus size={15} />
                   Новый чат
                 </button>
               </div>
               {pastSessions.length === 0 ? (
-                <p className="text-[12px] text-[#75838a]">
+                <p className="py-3 text-center text-[13px] text-[#75838a]">
                   Сохранённых прошлых чатов пока нет.
                 </p>
               ) : (
-                <ul className="max-h-52 space-y-1.5 overflow-y-auto">
+                <ul className="max-h-[52vh] space-y-2 overflow-y-auto no-scrollbar pr-0.5">
                   {pastSessions.map((item) => (
                     <li key={item.session_id}>
                       <button
@@ -808,18 +807,21 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
                             setShowHistory(false);
                           });
                         }}
-                        className={`w-full rounded-[10px] border px-2.5 py-2 text-left transition cursor-pointer ${
+                        className={`w-full rounded-[14px] border px-3.5 py-3 text-left transition active:scale-[0.99] cursor-pointer ${
                           session?.session_id === item.session_id
-                            ? 'border-[#087481] bg-[#eef6f7]'
-                            : 'border-[#e5f0f2] bg-[#fafcfd] hover:bg-[#eef6f7]'
+                            ? 'border-[#087481] bg-[#eef6f7] shadow-[0_2px_10px_rgba(8,116,129,0.1)]'
+                            : 'border-[#e2eef0] bg-[#f8fbfc] hover:bg-[#eef6f7]'
                         }`}
                       >
-                        <p className="truncate text-[13px] font-medium text-[#1a2124]">
+                        <p className="truncate text-[14px] font-semibold text-[#1a2124]">
                           {item.title}
                         </p>
-                        <p className="text-[11px] text-[#75838a]">
-                          Сообщений: {item.turns_count} · Счёт •• {item.account_number.slice(-4)}
-                        </p>
+                        <div className="mt-1 flex items-center gap-2 text-[12px] text-[#6d7c83]">
+                          <span className="rounded-md bg-white px-1.5 py-0.5 text-[11px] font-medium text-[#087481] border border-[#d6e7ea]">
+                            Счёт •• {item.account_number.slice(-4)}
+                          </span>
+                          <span>Сообщений: {item.turns_count}</span>
+                        </div>
                       </button>
                     </li>
                   ))}

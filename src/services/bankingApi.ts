@@ -1,3 +1,5 @@
+import { getActivePhoneProfile } from './phoneProfile';
+
 export interface Client {
   client_id: number;
   name: string;
@@ -88,7 +90,12 @@ const baseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
 export const voiceEnabled = import.meta.env.VITE_VOICE_ENABLED !== 'false';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(baseUrl + '/v1' + path, options);
+  const phone = getActivePhoneProfile();
+  const headers = new Headers(options?.headers);
+  if (phone && !headers.has('X-Phone-ID')) {
+    headers.set('X-Phone-ID', phone.phoneId);
+  }
+  const response = await fetch(baseUrl + '/v1' + path, { ...options, headers });
   const data = await response.json().catch(() => null);
   if (!response.ok || data === null) {
     const detail: unknown = data?.detail;

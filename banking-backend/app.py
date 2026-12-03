@@ -24,7 +24,7 @@ from bank import ACCOUNT, AMOUNT, DATE, PURPOSE, RECIPIENT, ROOT, TOKEN, attrs, 
 from intent_provider import load_intent_provider
 from risk_engine import RiskAssessment, assess_risk, match_counterparties, validate_iban, validate_unp
 from safety import BALANCE_DISABLED, DEFAULT_LIMIT, HISTORY_DISABLED, HISTORY_UNKNOWN, NEW_RECIPIENT, PAYMENTS_DISABLED, settings
-from telemetry import emit_event, recent_events, subscribe_events
+from telemetry import PHONE_CONTEXT, emit_event, recent_events, subscribe_events
 from media import router as media_router
 
 FIXTURE_DAY = "01.12.2026"
@@ -101,7 +101,17 @@ async def startup(app):
 
 app = FastAPI(title="API банковского помощника для PWA", version="1.0", lifespan=startup)
 app.add_middleware(CORSMiddleware,allow_origins=os.environ.get("PWA_ORIGINS","http://localhost:5173,http://127.0.0.1:5173").split(","),
-                   allow_methods=["GET","POST"],allow_headers=["Content-Type"])
+                   allow_methods=["GET","POST"],allow_headers=["Content-Type","X-Phone-ID"])
+
+
+@app.middleware("http")
+async def bind_phone_telemetry(request: Request, call_next):
+    raw_phone = (request.headers.get("X-Phone-ID") or "").strip().lower()
+    token = PHONE_CONTEXT.set(raw_phone)
+    try:
+        return await call_next(request)
+    finally:
+        PHONE_CONTEXT.reset(token)
 app.include_router(bank)
 app.include_router(media_router)
 

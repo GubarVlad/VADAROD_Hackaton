@@ -11,8 +11,10 @@ import type {
   Transaction,
 } from './types/domain';
 import { db, getAuthSession, setAuthSession } from './services/database';
+import { getActivePhoneProfile } from './services/phoneProfile';
 import { BottomNavBar } from './components/BottomNavBar';
 import { AiChatModal } from './components/AiChatModal';
+import { OnboardingModal, isOnboardingHidden } from './components/OnboardingModal';
 import { PaymentFormModal } from './components/PaymentFormModal';
 import { SmsSignModal } from './components/SmsSignModal';
 import { LoginScreen } from './screens/LoginScreen';
@@ -23,8 +25,9 @@ import { ProductsScreen } from './screens/ProductsScreen';
 import { InfoScreen } from './screens/InfoScreen';
 
 export function App() {
+  const phoneProfile = getActivePhoneProfile();
   const [isAuthenticated, setIsAuthenticated] = useState(
-    () => getAuthSession().isAuthenticated
+    () => Boolean(phoneProfile) || getAuthSession().isAuthenticated
   );
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [companies, setCompanies] = useState<Company[]>([]);
@@ -36,6 +39,14 @@ export function App() {
   const [rates, setRates] = useState<CurrencyRate[]>([]);
 
   const [aiChatOpen, setAiChatOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+
+  const handleOpenAiChat = useCallback(() => {
+    setAiChatOpen(true);
+    if (!isOnboardingHidden()) {
+      setOnboardingOpen(true);
+    }
+  }, []);
   const [paymentModal, setPaymentModal] = useState<{
     open: boolean;
     title: string;
@@ -100,8 +111,8 @@ export function App() {
   );
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    loadData(phoneProfile?.clientId);
+  }, [loadData, phoneProfile?.clientId]);
 
   const handleLogin = (login: string) => {
     setAuthSession(true, login);
@@ -261,7 +272,7 @@ export function App() {
                   transactions={transactions}
                   documents={documents}
                   onNavigateTab={setActiveTab}
-                  onOpenAiChat={() => setAiChatOpen(true)}
+                  onOpenAiChat={handleOpenAiChat}
                   onNotify={notify}
                 />
               )}
@@ -290,7 +301,7 @@ export function App() {
                   activeCompany={activeCompany}
                   onSelectCompany={handleSelectCompany}
                   rates={rates}
-                  onOpenAiChat={() => setAiChatOpen(true)}
+                  onOpenAiChat={handleOpenAiChat}
                   onLogout={handleLogout}
                   onResetDemo={handleResetDemo}
                   onNotify={notify}
@@ -310,6 +321,11 @@ export function App() {
               onDataChanged={() => void loadData(activeCompany?.id)}
               activeClientId={activeCompany ? Number(activeCompany.id) : undefined}
               activeAccountNumber={(accounts.find((a) => a.id === selectedAccountId) || accounts[0])?.number.replace(/\s+/g, '')}
+            />
+
+            <OnboardingModal
+              open={onboardingOpen}
+              onClose={() => setOnboardingOpen(false)}
             />
 
             <PaymentFormModal
