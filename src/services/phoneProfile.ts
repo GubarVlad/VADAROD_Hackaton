@@ -14,6 +14,10 @@ export const PHONE_PROFILES: Record<string, PhoneProfile> = {
 
 export function getActivePhoneProfile(): PhoneProfile | null {
   if (typeof window === 'undefined') return null;
+  const demo = Number(new URLSearchParams(window.location.search).get('demo'));
+  if (Number.isInteger(demo) && demo >= 1 && demo <= 4) {
+    return { ...PHONE_PROFILES[`phone${demo}`], clientId: String(9000 + demo), label: `Телефон ${demo}` };
+  }
   const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0]?.toLowerCase();
   return seg && PHONE_PROFILES[seg] ? PHONE_PROFILES[seg] : null;
 }

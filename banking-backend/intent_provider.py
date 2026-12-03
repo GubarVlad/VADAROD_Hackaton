@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ROOT = Path(__file__).parent
 KNOWLEDGE_DB = ROOT / "knowledge.sqlite"
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_URL = "https://api.inworld.ai/v1/chat/completions" if os.environ.get('INTENT_PROVIDER') == 'inworld' else "https://api.groq.com/openai/v1/chat/completions"
+AUTH_SCHEME = 'Basic ' if os.environ.get('INTENT_PROVIDER') == 'inworld' else 'Bearer '
 
 ROUTES = {
     "balance": "balance",
@@ -234,11 +235,11 @@ class DualGroqProvider:
     fixture = "groq-fixtures.sqlite"
 
     def __init__(self):
-        self.core_model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
-        self.external_model = os.environ.get("GROQ_EXTERNAL_MODEL", self.core_model)
+        self.core_model = os.environ.get("INWORLD_MODEL") if os.environ.get('INTENT_PROVIDER') == 'inworld' else os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+        self.external_model = os.environ.get("INWORLD_EXTERNAL_MODEL", self.core_model) if os.environ.get('INTENT_PROVIDER') == 'inworld' else os.environ.get("GROQ_EXTERNAL_MODEL", self.core_model)
         self.model = self.core_model
 
-        self.core_api_key = os.environ.get("GROQ_API_KEY")
+        self.core_api_key = os.environ.get("INWORLD_API_KEY") if os.environ.get('INTENT_PROVIDER') == 'inworld' else os.environ.get("GROQ_API_KEY")
         self.external_api_key = os.environ.get("GROQ_EXTERNAL_API_KEY") or self.core_api_key
         raw_audio_key = (os.environ.get("GROQ_AUDIO_API_KEY") or "").strip()
         self.audio_api_key = (
@@ -281,11 +282,17 @@ class DualGroqProvider:
                 },
             }
 
+        if os.environ.get('INTENT_PROVIDER') == 'inworld':
+            payload.pop('max_completion_tokens', None)
+            payload['max_tokens'] = 350
+            payload['response_format'] = {'type':'json_schema','json_schema':{
+                'name':'banking_intent','strict':True,'schema':ChatIntent.model_json_schema()}}
+
         try:
             async with httpx.AsyncClient(timeout=25, trust_env=False) as client:
                 response = await client.post(
                     GROQ_URL,
-                    headers={"Authorization": "Bearer " + self.external_api_key},
+                    headers={"Authorization": AUTH_SCHEME + self.external_api_key},
                     json=payload,
                 )
                 response.raise_for_status()
@@ -315,7 +322,7 @@ class DualGroqProvider:
                 async with httpx.AsyncClient(timeout=25, trust_env=False) as client:
                     social = await client.post(
                         GROQ_URL,
-                        headers={"Authorization": "Bearer " + self.external_api_key},
+                        headers={"Authorization": AUTH_SCHEME + self.external_api_key},
                         json={
                             "model": self.external_model,
                             "messages": conversation,
@@ -343,6 +350,9 @@ class DualGroqProvider:
         default_steps: list[str],
     ) -> CoreReasoningOutput:
         """Внутренний главный ИИ (Core Reasoning): формирует понятный Chain-of-Thought и сообщение для UI."""
+        if os.environ.get('INTENT_PROVIDER') == 'inworld' and os.environ.get('CORE_REASONING_ENABLED', 'false') != 'true':
+            # Bank-generated explanations use checked facts and avoid a second inference call.
+            return CoreReasoningOutput(ui_message=default_message, steps=default_steps)
         prompt = (
             "Ты внутреннее ядро рассуждений (Core Reasoning Engine) AI-банкинг агента для ИП. "
             "На основе ТОЛЬКО проверенных фактов из банковского API и оценки риска сформируй JSON: "
@@ -385,7 +395,7 @@ class DualGroqProvider:
             async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
                 response = await client.post(
                     GROQ_URL,
-                    headers={"Authorization": "Bearer " + self.core_api_key},
+                    headers={"Authorization": AUTH_SCHEME + self.core_api_key},
                     json=payload,
                 )
                 response.raise_for_status()
@@ -442,7 +452,7 @@ class ReplayIntentProvider:
 
 def load_intent_provider() -> IntentProvider:
     provider = os.environ.get("INTENT_PROVIDER", "groq")
-    if provider == "groq":
+    if provider in {"groq", "inworld"}:
         return DualGroqProvider()
     if provider == "replay":
         fixture = os.environ.get("INTENT_REPLAY_FILE")

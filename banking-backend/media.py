@@ -119,6 +119,26 @@ async def transcribe(request: Request):
     if not suffix:
         raise HTTPException(415, "Поддерживаются M4A, MP3, WAV, WebM, OGG и MP4")
     data = await upload(request, 12 * 1024 * 1024)
+    if os.environ.get('INTENT_PROVIDER') == 'inworld':
+        import base64
+        try:
+            async with httpx.AsyncClient(timeout=45, trust_env=False) as client:
+                result = await client.post('https://api.inworld.ai/stt/v1/transcribe',
+                    headers={'Authorization':'Basic '+os.environ['INWORLD_API_KEY']},
+                    json={'transcribeConfig':{'modelId':'inworld/inworld-stt-1',
+                        'language':'ru','audioEncoding':'AUTO_DETECT'},
+                        'audioData':{'content':base64.b64encode(data).decode()}})
+                result.raise_for_status()
+                text = result.json()['transcription']['transcript'].strip()
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            raise HTTPException(503 if status in {401,403} else 429 if status==429 else 502,
+                'Распознавание голоса временно недоступно. Попробуйте позже или используйте диктовку клавиатуры.') from error
+        except (httpx.HTTPError, KeyError, ValueError) as error:
+            raise HTTPException(502,'Не удалось распознать запись. Повторите запись или используйте диктовку клавиатуры.') from error
+        if not text:
+            raise HTTPException(422,'Речь не распознана. Попробуйте говорить ближе к микрофону.')
+        return Extraction(text=text,suggested_message=text[:1500])
     if not isinstance(provider, GroqIntentProvider):
         return await transcribe_local(data, suffix)
     try:
@@ -329,6 +349,11 @@ async def recognize(request: Request, session_id: str = "", page: int = 1):
     suffix = {"application/pdf":".pdf","image/jpeg":".jpg","image/png":".png","image/heic":".heic","image/heif":".heif"}.get(content_type)
     if not suffix:
         raise HTTPException(415, "Выберите PDF, JPEG, PNG или HEIC")
+    if os.environ.get('INTENT_PROVIDER') == 'inworld' and content_type in {'image/png','image/jpeg'}:
+        from inworld_vision import InworldIntentProvider
+        data = await upload(request, 8 * 1024 * 1024)
+        text = await InworldIntentProvider().recognize(data, content_type)
+        return Extraction(text=text, suggested_message=suggest(text))
     from layout_ocr import recipient_layout, blue_form_image, russian_card, foreign_iban_card
     metadata = {}
     notice = ""

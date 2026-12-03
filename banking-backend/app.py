@@ -95,6 +95,9 @@ async def startup(app):
             conn.execute("ALTER TABLE payment_settings ADD COLUMN allow_payments INTEGER NOT NULL DEFAULT 1")
     with connect(f"file:{ROOT / 'knowledge.sqlite'}?mode=ro",uri=True) as conn:
         app.state.catalog = dict(conn.execute("SELECT id,title FROM operations"))
+    if cloud_fixture:
+        from demo_accounts import ensure_demo_accounts
+        ensure_demo_accounts(app.state.database, ROOT / cloud_fixture)
     app.state.intent_provider = provider
     yield
 
@@ -204,7 +207,9 @@ class Reply(BaseModel):
 
 @app.get("/health")
 def health(request: Request):
-    return {"status":"ok","model":request.app.state.intent_provider.model}
+    provider = request.app.state.intent_provider
+    return {"status":"ok","model":getattr(provider,'external_model',provider.model),
+            "core_model":getattr(provider,'core_model',provider.model)}
 
 
 @app.get("/v1/clients")

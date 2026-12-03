@@ -1,0 +1,18 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HTTPS демо банка</title><style>body{font:17px -apple-system,Arial,sans-serif;line-height:1.5;margin:24px auto;padding:0 20px;max-width:620px;color:#182a2c;background:#eef6f7}a,button{display:block;padding:12px;margin:12px 0;background:white;color:#07505a;border:1px solid #aacbcc;border-radius:12px}small{word-break:break-all}#state{white-space:pre-wrap}</style></head><body>
+<h1>HTTPS для микрофона</h1>
+<p>Телефоны и ноутбук должны быть в одной Wi-Fi сети.</p>
+<h2>iPhone / iPad</h2>
+<a href="/vadarod-demo.mobileconfig">1. Скачать профиль VADAROD Demo HTTPS</a>
+<p>Настройки → Основные → VPN и управление устройством → загруженный профиль VADAROD Demo HTTPS → Установить. Затем Основные → Об этом устройстве → Доверие сертификатам → включить полное доверие VADAROD Demo Local CA.</p>
+<h2>Android</h2>
+<a href="/vadarod-demo-ca.cer" download>1. Скачать сертификат CA</a>
+<p>Настройки → Безопасность → Другие настройки безопасности → Шифрование и учётные данные → Установить сертификат → Сертификат центра сертификации (CA). Выбрать скачанный файл. Названия пунктов зависят от телефона. Открывать приложение в Chrome.</p>
+<h2>Открыть после установки</h2><div id="links"></div>
+<h2>Проверить микрофон</h2><p id="state">Проверяем защищённое соединение…</p><button id="mic">Разрешить микрофон и проверить</button>
+<p>Этот сертификат расширяет доверие телефона к локальному центру сертификации. Удалите его после демонстрации. Закрытые ключи остаются только на ноутбуке.</p>
+<script>
+var host=location.hostname;var base='https://'+host+':5443';var links=document.getElementById('links');
+for(var i=1;i<=4;i++){var a=document.createElement('a');a.href=base+'/compat.html?demo='+i+'&v=localhttps1';a.textContent='Телефон '+i+' — открыть банк';links.appendChild(a);}
+document.getElementById('state').textContent=window.isSecureContext?'HTTPS защищён. Можно проверить микрофон.':'Сейчас открыт HTTP. После установки сертификата откройте '+base+'/setup-https.html';
+document.getElementById('mic').onclick=function(){var state=document.getElementById('state');if(!window.isSecureContext||!navigator.mediaDevices){state.textContent='Для проверки откройте '+base+'/setup-https.html';return;}navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){stream.getTracks().forEach(function(t){t.stop();});state.textContent='Микрофон доступен! Возвращайтесь в чат и нажимайте нашу кнопку записи.';}).catch(function(e){state.textContent='Микрофон: '+e.name+'. Разрешите микрофон в настройках сайта.';});};
+</script></body></html>

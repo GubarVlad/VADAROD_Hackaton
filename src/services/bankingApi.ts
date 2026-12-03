@@ -92,10 +92,18 @@ export const voiceEnabled = import.meta.env.VITE_VOICE_ENABLED !== 'false';
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const phone = getActivePhoneProfile();
   const headers = new Headers(options?.headers);
-  if (phone && !headers.has('X-Phone-ID')) {
-    headers.set('X-Phone-ID', phone.phoneId);
+  if (phone && !headers.has('X-Phone-ID')) headers.set('X-Phone-ID', phone.phoneId);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 65000);
+  let response: Response;
+  try {
+    response = await fetch(baseUrl + '/v1' + path, { ...options, headers, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('Ответ занял слишком много времени. Проверьте историю или баланс перед повтором платёжного запроса.');
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
-  const response = await fetch(baseUrl + '/v1' + path, { ...options, headers });
   const data = await response.json().catch(() => null);
   if (!response.ok || data === null) {
     const detail: unknown = data?.detail;

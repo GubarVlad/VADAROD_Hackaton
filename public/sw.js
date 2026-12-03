@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sber-business-v2';
+const CACHE_NAME = 'sber-business-final-distinct-balances1';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {

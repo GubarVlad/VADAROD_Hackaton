@@ -143,6 +143,9 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
   const stream = useRef<MediaStream | null>(null);
   const camStream = useRef<MediaStream | null>(null);
   const camVideoRef = useRef<HTMLVideoElement>(null);
+  const nativeCameraRef = useRef<HTMLInputElement>(null);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraError, setCameraError] = useState('');
   const stopMeter = useRef<(() => void) | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const thread = useRef<HTMLDivElement>(null);
@@ -160,7 +163,32 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
       camStream.current = null;
     }
     setCameraOpen(false);
+    setCameraReady(false);
   }
+
+  function openNativeCamera() {
+    stopCamera();
+    setShowMedia(false);
+    nativeCameraRef.current?.click();
+  }
+
+  useEffect(() => {
+    if (!cameraOpen) return;
+    const video = camVideoRef.current;
+    if (!video || !camStream.current) return;
+    let active = true;
+    setCameraReady(false);
+    setCameraError('');
+    video.srcObject = camStream.current;
+    void video.play().catch(() => {
+      if (active) setCameraError('Не удалось показать камеру. Используйте камеру телефона.');
+    });
+    const timer = setTimeout(() => {
+      if (active && (video.readyState < 2 || !video.videoWidth))
+        setCameraError('Предпросмотр недоступен. Откройте камеру телефона.');
+    }, 5000);
+    return () => { active = false; clearTimeout(timer); video.srcObject = null; };
+  }, [cameraOpen]);
 
   function stopRecording(discard: boolean) {
     stopMeter.current?.();
@@ -182,6 +210,10 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
     const id = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
     return () => clearInterval(id);
   }, [recording]);
+
+  useEffect(() => {
+    if (recording && recordSeconds >= 60) stopRecording(false);
+  }, [recording, recordSeconds]);
 
   const [vpStyle, setVpStyle] = useState<{ top: number; height: number }>();
 
@@ -215,11 +247,12 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
       setSession(undefined);
       return;
     }
-    if (
-      session &&
-      (!activeClientId || session.client_id === activeClientId) &&
-      (!activeAccountNumber || session.account_number === activeAccountNumber)
-    ) {
+    const demoSlot = Number(new URLSearchParams(location.search).get('demo'));
+    const demoClientId = demoSlot >= 1 && demoSlot <= 4 ? 9000 + demoSlot : undefined;
+    if (session && (demoClientId
+      ? session.client_id === demoClientId
+      : (!activeClientId || session.client_id === activeClientId) &&
+        (!activeAccountNumber || session.account_number === activeAccountNumber))) {
       return;
     }
 
@@ -230,6 +263,7 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
         if (!active) return;
         const available = list.filter((item) => item.accounts.length);
         const firstClient =
+          available.find((item) => item.client_id === demoClientId) ||
           (activeClientId ? available.find((item) => item.client_id === activeClientId) : undefined) ||
           available[0];
         if (!firstClient) {
@@ -446,6 +480,10 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
     setShowMedia(false);
     setSignalDetected(false);
     setRecordSeconds(0);
+    if (!window.isSecureContext) {
+      setError('Запись микрофона доступна по HTTPS. В локальной сети нажмите микрофон на клавиатуре телефона или прикрепите аудиофайл через скрепку.');
+      return;
+    }
 
     void run(async () => {
       if (
@@ -454,14 +492,25 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
       ) {
         throw new Error('Микрофон недоступен. Выберите аудиофайл через скрепку.');
       }
-      const media = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let media: MediaStream;
+      try {
+        media = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (error) {
+        const name = error instanceof DOMException ? error.name : '';
+        throw new Error(name === 'NotAllowedError'
+          ? 'Разрешите микрофон для этого сайта в настройках Safari или Chrome и повторите запись.'
+          : name === 'NotFoundError' ? 'Микрофон не найден. Проверьте гарнитуру.'
+          : 'Не удалось включить микрофон. Закройте другие приложения записи и повторите.');
+      }
       if (!isOpen.current) {
         media.getTracks().forEach((track) => track.stop());
         return;
       }
       stream.current = media;
       try {
-        const active = new MediaRecorder(media);
+        const mimeType = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus']
+          .find(type => MediaRecorder.isTypeSupported(type));
+        const active = mimeType ? new MediaRecorder(media, { mimeType }) : new MediaRecorder(media);
         let monitored = false;
         let audibleFrames = 0;
         // Use the recorder's stream for metering so only one service captures the microphone.
@@ -486,7 +535,7 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
         };
         active.onstop = () => {
           if (!isOpen.current) return;
-          if (!chunks.length || (monitored && audibleFrames < 2)) {
+          if (!chunks.length) {
             setError('В записи не слышно голоса. Проверьте выбранный микрофон и повторите запись.');
           } else {
             const mime = active.mimeType || chunks[0]?.type || '';
@@ -494,6 +543,10 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
           }
         };
         recorder.current = active;
+        active.onerror = () => {
+          stopRecording(true);
+          setError('Запись прервалась. Попробуйте ещё раз или прикрепите аудиофайл.');
+        };
         active.start();
         setRecording(true);
       } catch (e) {
@@ -504,6 +557,10 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
   }
 
   async function openLiveCamera() {
+    if (/Android/i.test(navigator.userAgent) || !navigator.mediaDevices?.getUserMedia) {
+      openNativeCamera();
+      return;
+    }
     setShowMedia(false);
     setCamZoom(1);
     setFocusPoint(null);
@@ -511,22 +568,24 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
       try {
         const s = await navigator.mediaDevices.getUserMedia({
           video: {
-            facingMode: 'environment',
+            facingMode: { ideal: 'environment' },
             width: { ideal: 3840 },
             height: { ideal: 2160 },
           },
           audio: false,
         });
+        if (!isOpen.current) {
+          s.getTracks().forEach(track => track.stop());
+          return;
+        }
         camStream.current = s;
         setCameraOpen(true);
-        setTimeout(() => {
-          if (camVideoRef.current) camVideoRef.current.srcObject = s;
-        }, 60);
         return;
       } catch {
         // fallback to file input
       }
     }
+    setError('Не удалось открыть предпросмотр. Используйте камеру телефона или выберите готовое фото через скрепку.');
     setShowMedia(true);
   }
 
@@ -568,7 +627,7 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
 
   async function capturePhoto() {
     const video = camVideoRef.current;
-    if (!video) return;
+    if (!video || !cameraReady || !video.videoWidth || !video.videoHeight) return;
     const track = camStream.current?.getVideoTracks()?.[0];
     const ImageCaptureCtor = (window as unknown as {
       ImageCapture?: new (t: MediaStreamTrack) => { takePhoto: () => Promise<Blob> };
@@ -1354,10 +1413,19 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
           </div>
         )}
 
+        <input ref={nativeCameraRef} type="file" accept="image/*" capture="environment"
+          aria-label="Снимок камерой телефона" className="hidden"
+          onChange={event => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = '';
+            if (file) extract('photo', file);
+          }} />
         {/* Minimalist Live Camera Overlay (with Zoom Slider & Tap-to-Focus) */}
         {cameraOpen && (
           <div className="absolute inset-0 z-30 bg-black flex flex-col">
             <div className="shrink-0 flex items-center justify-end p-3 bg-black/70">
+              <button type="button" onClick={openNativeCamera}
+                className="mr-auto text-white text-xs underline px-2">Камера телефона</button>
               <button
                 type="button"
                 onClick={stopCamera}
@@ -1377,9 +1445,12 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
                 autoPlay
                 playsInline
                 muted
+                onPlaying={() => setCameraReady(true)}
+                onLoadedData={() => setCameraReady(true)}
                 style={{ transform: `scale(${camZoom})` }}
                 className="w-full h-full object-cover transition-transform duration-150 ease-out"
               />
+              {!cameraReady && <p className="absolute inset-x-4 top-4 text-white text-center" role="status">{cameraError || 'Запускаем камеру…'}</p>}
               {focusPoint && (
                 <div
                   key={focusPoint.key}
@@ -1408,6 +1479,7 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
               <button
                 type="button"
                 onClick={capturePhoto}
+                disabled={!cameraReady}
                 aria-label="Снять фото"
                 className="w-[64px] h-[64px] rounded-full border-[3px] border-white p-1 flex items-center justify-center active:scale-95 transition cursor-pointer"
               >

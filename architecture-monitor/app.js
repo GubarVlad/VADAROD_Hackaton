@@ -1,14 +1,10 @@
-const apiBase =
-  window.location.hostname === '127.0.0.1' &&
-  ['18600', '18625'].includes(window.location.port)
-    ? ''
-    : 'http://127.0.0.1:18600';
+const apiBase = window.location.origin;
 
 const PHONE_META = {
   phone1: { label: 'iPhone 1', color: '#38bdf8' },
   phone2: { label: 'iPhone 2', color: '#a855f7' },
   phone3: { label: 'iPhone 3', color: '#f59e0b' },
-  phone4: { label: 'iPhone 4', color: '#10b981' },
+  phone4: { label: 'Android / Телефон 4', color: '#10b981' },
   default: { label: 'Web', color: '#4d9ca6' },
 };
 
