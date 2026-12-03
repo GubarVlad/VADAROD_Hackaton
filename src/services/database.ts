@@ -401,6 +401,7 @@ class SqliteApiDatabaseAdapter implements DatabaseAdapter {
           recipient_account: payload.recipientAccount,
           recipient_unp: payload.recipientUnp,
           amount: payload.amount,
+          currency: payload.currency,
           purpose: payload.purpose,
           mode: payload.mode || 'execute',
         }),

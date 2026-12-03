@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { PaymentDraft } from '../services/bankingApi';
 
 interface Props {
@@ -25,14 +25,14 @@ export function ChatPaymentCard({ draft, busy, outcome, onSave, onDecision }: Pr
   const normalizedAccount = account.replace(/\s+/g, '').toUpperCase();
   const isValidByIban = /^BY\d{2}[A-Z0-9]{24}$/.test(normalizedAccount);
   const accountValid = isForeignRoute ? normalizedAccount.length >= 10 : isValidByIban;
-  const needsReview = Boolean(draft.recipient_warning);
-  const isReviewed = !needsReview || reviewed;
   const dirty =
     normalizedAccount !== (draft.recipient_account ?? '').toUpperCase() ||
     purpose !== (draft.purpose ?? '') ||
     (changes.amount !== undefined && normalizedAmount !== draft.amount);
+  const isReviewed = reviewed && !dirty;
   const fieldStyle = 'w-full rounded border-b border-[#b8d9db] bg-transparent py-1 text-[#324046] focus:outline-[#087481]';
   const defaultPurpose = 'Оплата по реквизитам';
+  useEffect(() => { setReviewed(false); }, [normalizedAccount, purpose, normalizedAmount]);
 
   function handleAccountInput(raw: string) {
     const sanitized = isForeignRoute
@@ -191,9 +191,9 @@ export function ChatPaymentCard({ draft, busy, outcome, onSave, onDecision }: Pr
       )}
       {error && <p className="mt-1.5 text-[12px] text-[#b91c1c]" role="alert">{error}</p>}
 
-      {draft.recipient_warning && !outcome && (
+      {!outcome && (
         <div className="mt-3 rounded-[12px] bg-[#fff4d7] p-2.5 text-[#6d4700] border border-[#f59e0b]/30">
-          <p className="text-[12px] leading-snug">{draft.recipient_warning}</p>
+          <p className="text-[12px] leading-snug">{draft.recipient_warning || 'Проверьте получателя, IBAN, сумму и назначение перед запросом СМС-кода.'}</p>
           <label className="mt-2 flex items-center gap-2 text-[12px] font-medium cursor-pointer">
             <input
               type="checkbox"

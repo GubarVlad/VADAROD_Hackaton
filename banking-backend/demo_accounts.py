@@ -11,12 +11,13 @@ def decode(value):
     return value
 
 def ensure_demo_accounts(database, fixture):
+    from demo_restore import demo_iban
     with sqlite3.connect(fixture) as source, sqlite3.connect(database) as target:
         client = source.execute('SELECT id FROM clients ORDER BY id LIMIT 1').fetchone()[0]
         original = source.execute('SELECT number FROM accounts WHERE client=? LIMIT 1',(client,)).fetchone()[0]
         for slot in range(1,5):
             ident=9000+slot
-            account=f'BY00DEMO{slot:018d}'
+            account=demo_iban(slot)
             if target.execute('SELECT 1 FROM clients WHERE id=?',(ident,)).fetchone():
                 for table in ('counterparties','documents'):
                     for key,raw in target.execute(f'SELECT id,payload FROM {table} WHERE client=?',(ident,)).fetchall():

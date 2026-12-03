@@ -173,7 +173,7 @@ export const banking = {
       ...(amount !== undefined ? { amount } : {}),
     }),
   sms: (session: string, draft: string) =>
-    post<SmsChallenge>(`/sessions/${session}/drafts/${draft}/sms`, {}),
+    post<SmsChallenge>(`/sessions/${session}/drafts/${draft}/sms`, { reviewed_recipient: true }),
   decide: (
     session: string,
     draft: string,

@@ -209,7 +209,7 @@ def test_acceptance_scenarios_cover_all_seven_points(client):
     ).json()
     assert payment["status"] == "confirmation_required"
     draft_id = payment["draft"]["draft_id"]
-    sms = client.post(f"/v1/sessions/{sid}/drafts/{draft_id}/sms", json={}).json()
+    sms = client.post(f"/v1/sessions/{sid}/drafts/{draft_id}/sms", json={'reviewed_recipient':True}).json()
     blocked = client.post(
         f"/v1/sessions/{sid}/drafts/{draft_id}/decision",
         json={"action": "confirm", "reviewed_recipient": False, "sms_code": sms["demo_code"]},
@@ -336,7 +336,7 @@ def test_payment_risk_corridors_and_sms_sign(client):
     assert ok_resp["risk_assessment"]["level"] in ("GREEN", "YELLOW")
     draft_id = ok_resp["draft"]["draft_id"]
 
-    sms_resp = client.post(f"/v1/sessions/{sid}/drafts/{draft_id}/sms", json={}).json()
+    sms_resp = client.post(f"/v1/sessions/{sid}/drafts/{draft_id}/sms", json={'reviewed_recipient':True}).json()
     code = sms_resp["demo_code"]
 
     # Сервер обязан остановить подтверждение даже при отсутствии

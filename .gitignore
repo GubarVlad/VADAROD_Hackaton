@@ -8,6 +8,7 @@ dist/
 banking-backend/.venv/
 banking-backend/runtime.sqlite
 banking-backend/groq-runtime.sqlite
+banking-backend/*.sqlite.before-*
 banking-backend/__pycache__/
 public/vadarod-demo-ca.cer
 public/vadarod-demo.mobileconfig

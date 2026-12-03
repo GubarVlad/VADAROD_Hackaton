@@ -98,6 +98,8 @@ async def startup(app):
     if cloud_fixture:
         from demo_accounts import ensure_demo_accounts
         ensure_demo_accounts(app.state.database, ROOT / cloud_fixture)
+    from demo_restore import restore
+    restore(app.state.database, ROOT / 'fixtures.sqlite')
     app.state.intent_provider = provider
     yield
 
@@ -160,6 +162,10 @@ class SmsChallenge(BaseModel):
     expires_in: int
 
 
+class SmsRequest(BaseModel):
+    reviewed_recipient: bool = False
+
+
 class SafetySettings(BaseModel):
     allow_history: bool = True
     allow_balance: bool = True
@@ -216,7 +222,7 @@ def health(request: Request):
 def clients(request: Request):
     with db(request) as conn:
         return [{"client_id":r[0],"name":json.loads(r[1])["name"],
-                 "accounts":[x[0] for x in conn.execute("SELECT number FROM accounts WHERE client=? ORDER BY number",(r[0],))]}
+                 "accounts":[x[0] for x in conn.execute("SELECT number FROM accounts WHERE client=? ORDER BY (COALESCE((SELECT currency FROM account_currencies ac WHERE ac.client=accounts.client AND ac.number=accounts.number),'BYN') != 'BYN'), number",(r[0],))]}
                 for r in conn.execute("SELECT id,payload FROM clients ORDER BY id")]
 
 
@@ -254,7 +260,7 @@ def create_session(request: Request, body: SessionIn):
     ident = uuid4().hex
     with db(request) as conn:
         payload(conn,"clients",body.client_id)
-        accounts = [r[0] for r in conn.execute("SELECT number FROM accounts WHERE client=? ORDER BY number",(body.client_id,))]
+        accounts = [r[0] for r in conn.execute("SELECT number FROM accounts WHERE client=? ORDER BY (COALESCE((SELECT currency FROM account_currencies ac WHERE ac.client=accounts.client AND ac.number=accounts.number),'BYN') != 'BYN'), number",(body.client_id,))]
         if not accounts:
             raise HTTPException(422,"У клиента нет счёта в наборе балансов")
         if body.account_number and body.account_number not in accounts:
@@ -379,7 +385,7 @@ def view(doc):
             "photo_details":json.loads(values.get("PHOTO_DETAILS") or "{}"),"recipient_unp":values.get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"),
             "recipient_bic":values.get("COMMON_COLUMNS_CONTRAGENT_BANK_BIC"),
             "recipient_account":values.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT"),
-            "currency":"BYN","bank_status":doc["status"]["name"]}
+            "currency":doc.get('currency','BYN'),"bank_status":doc["status"]["name"]}
 
 
 def finish(request, ctx, reply, pending=None, remember=True):
@@ -498,8 +504,78 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
     trace = str(uuid4())
     text = body.message.strip()
     lower = text.casefold().replace("ё","е")
+    directory_recipient = None
     def reply(status,message,**kwargs):
         return Reply(status=status,message=message,trace_id=trace,**kwargs)
+    # A client-scoped address book is a normal read operation, not a dump of
+    # the bank database. Fetch via the same authenticated mock API as payments.
+    directory_query = re.sub(r'контр[\s-]+агент', 'контрагент', lower)
+    directory_request = (
+        re.search(r'\b(?:контрагент(?:ов|ы|ами|ах)|получател(?:ей|и)|поставщик(?:ов|и))\b', directory_query)
+        and re.search(r'покаж|показать|список|перечисл|открой|вывед|какие|кто|следующ', directory_query)
+        and not re.search(r'\b(?:оплати|заплати|переведи|отправь|создай|подготовь)\b', directory_query)
+    )
+    if directory_request:
+        if re.search(r'чуж|другого\s+(?:ип|клиента)|всех\s+(?:клиентов|ип)|всю\s+базу',directory_query):
+            return reply('clarification','Могу показать контрагентов только выбранного ИП. Для другого ИП переключите организацию в приложении.')
+        try:
+            entries = await api(request,ctx,trace,'GET',f'/clients/{ctx["client"]}/counterparties',step='list_counterparties')
+        except BankFailure as exc:
+            return reply('error',f'Не удалось получить контрагентов: {exc.detail or "банк временно недоступен"}.')
+        entries = sorted(entries,key=lambda cp:str(cp.get('name','')).casefold())
+        previous=(context.get('last') or {}).get('facts') or {}
+        offset=(previous.get('next_offset') or 0) if 'следующ' in directory_query else 0
+        page=entries[offset:offset+20]
+        if not entries:
+            return finish(request,ctx,reply('answer','У выбранного ИП пока нет сохранённых контрагентов.',facts={'counterparties':[],'total':0},steps=['Запрошен справочник контрагентов выбранного ИП через API банка.']),pending)
+        if not page:
+            return reply('answer','Это весь список контрагентов выбранного ИП. Напишите «Покажи моих контрагентов», чтобы открыть его сначала.')
+        visible=[{k:cp.get(k,'') for k in ('name','unp','account')} for cp in page]
+        directory_state={'client':ctx['client'],'account':ctx['account'],'offset':offset,
+                         'entries':[{k:cp.get(k,'') for k in ('counterparty_id','name','unp','account')} for cp in page]}
+        context['directory']=directory_state
+        ctx['context']=json.dumps(context,ensure_ascii=False)
+        lines=[f'Контрагенты выбранного ИП: {offset+1}–{offset+len(page)} из {len(entries)}.']
+        for i,cp in enumerate(visible,offset+1):
+            lines.append(f'{i}. {cp["name"] or "Без названия"}\nУНП: {cp["unp"] or "не указан"}\nСчёт: {cp["account"] or "не указан"}')
+        more=offset+len(page)<len(entries)
+        return finish(request,ctx,reply('answer','\n\n'.join(lines),facts={'counterparties':visible,'total':len(entries),'next_offset':offset+len(page) if more else None},steps=['Получен справочник контрагентов только выбранного ИП через API банка.'],options=[{'label':'Следующие контрагенты','value':'Покажи следующих контрагентов'}] if more else []),pending)
+    ordinal = re.search(r'\b(первому|второму|третьему|четвертому|пятому|шестому|седьмому|восьмому|девятому|десятому)\b|(?:\bномер\s*|№\s*|\bполучателю\s+)(\d+)\b|\b(\d+)[- ]?(?:му|ому)\b',lower)
+    if ordinal and re.search(r'\b(?:переведи|оплати|отправь|перечисли|подготовь)\b',lower) and not re.search(r'\b(?:счет|счета|счету|счете)\b',lower):
+        if len(list(re.finditer(ordinal.re,lower)))>1:
+            return reply('clarification','Укажите одного получателя по номеру из показанного списка.')
+        words=['первому','второму','третьему','четвертому','пятому','шестому','седьмому','восьмому','девятому','десятому']
+        index=words.index(ordinal[1])+1 if ordinal[1] else int(ordinal[2] or ordinal[3])
+        shown=context.get('directory') or {}
+        position=index-1-shown.get('offset',0)
+        if shown.get('client')!=ctx['client'] or shown.get('account')!=ctx['account'] or not 0<=position<len(shown.get('entries',[])):
+            return reply('clarification','Не могу однозначно выбрать получателя под этим номером. Сначала напишите «Покажи моих контрагентов» и используйте номер из показанного списка.')
+        selected=shown['entries'][position]
+        try:
+            current=await api(request,ctx,trace,'GET',f'/clients/{ctx["client"]}/counterparties',step='resolve_directory_recipient',failure=body.simulate_bank_error)
+        except BankFailure as exc:
+            return reply('error',f'Не удалось проверить получателя: {exc.detail or "банк недоступен"}.')
+        directory_recipient=next((cp for cp in current if all(cp.get(k,'')==selected.get(k,'') for k in ('counterparty_id','name','unp','account'))),None)
+        if directory_recipient is None:
+            return reply('clarification','Реквизиты выбранного получателя изменились или запись удалена. Покажите список контрагентов заново и проверьте данные.')
+        explicit_ibans=set(re.findall(r'\bBY\d{2}[A-Z0-9]{24}\b',text.upper()))
+        explicit_unps=set(re.findall(r'\bУНП\s*[:№]?\s*(\d{9})\b',text,re.I))
+        if (explicit_ibans and explicit_ibans!={selected.get('account','').upper()}) or (explicit_unps and explicit_unps!={selected.get('unp','')}):
+            return reply('clarification','Указанные реквизиты отличаются от получателя под выбранным номером. Уточните получателя; черновик не создан.')
+        if not explicit_amount(text,''):
+            return reply('clarification',f'Выбран получатель №{index}: {selected["name"]}. Укажите сумму, например: «Переведи {index}-му 50 рублей».')
+    from demo_restore import currency_for
+    with db(request) as conn:
+        account_currency=currency_for(conn,ctx['client'],ctx['account'])
+        if account_currency != 'BYN':
+            if re.search(r'баланс|остаток|сколько.*(?:сч[её]т|денег)',lower) and not re.search(r'после|если|перев|оплат',lower):
+                if not settings(conn,ctx['client'],ctx['account'])[2]:
+                    return reply('answer','Чтение баланса запрещено настройками доступа.')
+                row=conn.execute('SELECT balance FROM accounts WHERE client=? AND number=?',(ctx['client'],ctx['account'])).fetchone()
+                return reply('answer',f'На выбранном счёте {money(row[0])} {account_currency}.')
+            return reply('clarification',f'Выбран счёт {account_currency}. Валютный платёж доступен через «Создать» с этого счёта. Платёжный чат сейчас готовит черновики только в BYN; автоматическая конвертация не выполняется.')
+        if re.search(r'\b(?:usd|rub|eur)\b|доллар|российск\w*\s+руб|евро',lower):
+            return reply('clarification','Для валютного платежа выберите счёт USD или RUB и откройте «Создать». Чат не переводит валютную сумму в BYN автоматически.')
     if (re.search(r"в (?:самом )?начале|перв(?:ое|ым|ый|ая) (?:сообщени|вопрос|просьб)|с чего",lower)
             and re.search(r"что|како|напомни|повтори|покажи|с чего",lower)):
         with db(request) as conn:
@@ -591,12 +667,14 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         return reply("answer","Для выбранного счёта сохранённых черновиков нет.")
     change_amt_m = re.fullmatch(
         r"(?:пожалуйста[, ]+)?(?:измени(?:ть)?|поменя(?:й|ть)|исправ(?:ь|ить)|обнови(?:ть)?|постав(?:ь|ить)|сдела(?:й|ть))"
-        r"(?:\s+(?:сумм[уы]|плат[её]ж|черновик))?\s+(?:на|в|до)\s+(\d+(?:[.,]\d{1,2})?)(?:\s*(?:byn|руб(?:лей|ля|ль|\.)?))?[.! ]*",
+        r"(?:\s+(?:в\s+(?:этом\s+)?(?:черновике|платеже)\s+)?(?:сумм[уы](?:\s+(?:(?:этого|моего)\s+)?(?:платежа|черновика))?|платеж|черновик))?"
+        r"(?:\s+в\s+(?:этом\s+)?(?:черновике|платеже))?\s+(?:(?:на|в|до)\s+)?"
+        r"([−-]?\d(?:[\d \u00a0\u202f]*\d)?(?:[.,]\d{1,2})?)(?:\s*(?:byn|руб(?:лей|ля|ль|\.)?))?(?:[, ]+пожалуйста)?[.! ]*",
         lower,
     )
     if change_amt_m:
         try:
-            new_amt_minor = minor(change_amt_m[1])
+            new_amt_minor = minor(re.sub(r'\s+','',change_amt_m[1]))
         except (ArithmeticError, ValueError):
             return finish(request, ctx, reply("clarification", "Укажите положительную сумму в BYN с точностью до копейки."))
         updated_reply = None
@@ -633,6 +711,7 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
                         save(conn, ctx["client"], doc)
                         conn.execute("UPDATE approvals SET snapshot=? WHERE public_id=?", (json.dumps(doc["attributes"]), arow["public_id"]))
                         conn.execute("DELETE FROM payment_sms WHERE draft=?", (arow["public_id"],))
+                        conn.execute("UPDATE draft_safety SET reviewed=0 WHERE draft=?",(arow['public_id'],))
                         updated_view = DraftView(**view(doc), draft_id=arow["public_id"], recipient_warning=cur_warn or None)
                         updated_reply = reply(
                             "confirmation_required",
@@ -727,7 +806,9 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
             history.extend([{"role":"user","content":question},{"role":"assistant","content":answer}])
         if invoice:
             history.append({"role":"user","content":"Ранее приложенное фото, извлечённые данные: "+invoice["requisites"]})
-        if text.casefold().startswith("создай черновик перевода.") or continuation:
+        if directory_recipient:
+            intent=dict(intent='payment',recipient=directory_recipient['name'],amount=explicit_amount(text,''),date_from='',date_to='',purpose='Перевод средств')
+        elif text.casefold().startswith("создай черновик перевода.") or continuation:
             intent = dict(intent="payment",recipient="",amount="",date_from="",date_to="",purpose="")
         else:
             parsed = await provider.classify(text,pending.get("intent"),request.app.state.catalog,history,permissions=permissions_info,db_context=db_context)
@@ -929,6 +1010,8 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
             ibans = set(re.findall(r"\bBY\d{2}[A-Z0-9]{24}\b",text.upper()))
             search_query = query or text
             matches, match_type = match_counterparties(search_query, combined_cps, unps=unps, ibans=ibans)
+            if directory_recipient:
+                matches,match_type=[directory_recipient],'exact'
             if not matches and not (unps or ibans) and pending.get("intent") == "payment" and pending.get("recipient"):
                 matches, match_type = match_counterparties(pending["recipient"], combined_cps, unps=unps, ibans=ibans)
             emit_event(session_id=ident, trace_id=trace, step="validate_entities", status=200, detail=f"Поиск получателя ({match_type}): найдено {len(matches)}")
@@ -978,7 +1061,7 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
             if (self_transfer_phrase or self_llm) and not ibans:
                 with db(request) as conn:
                     other_accs = conn.execute(
-                        "SELECT number, balance FROM accounts WHERE client=? AND number!=? ORDER BY number",
+                        "SELECT number, balance FROM accounts WHERE client=? AND number!=? ORDER BY (COALESCE((SELECT currency FROM account_currencies ac WHERE ac.client=accounts.client AND ac.number=accounts.number),'BYN') != 'BYN'), number",
                         (ctx["client"], ctx["account"]),
                     ).fetchall()
                     crow = conn.execute("SELECT payload FROM clients WHERE id=?", (ctx["client"],)).fetchone()
@@ -1222,6 +1305,9 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
         excluded = {DATE,"COMMON_COLUMNS_DOC_NUMBER","COMMON_COLUMNS_DATE_RECEIVED","COMMON_COLUMNS_DATE_EXECUTED"}
         fields = {k:v for k,v in attrs(source).items() if k not in excluded}
         fields[DATE] = FIXTURE_DAY
+        fields['COMMON_COLUMNS_CONTRAGENT_ACCOUNT']=re.sub(r'\s+','',fields.get('COMMON_COLUMNS_CONTRAGENT_ACCOUNT','')).upper()
+        if not validate_iban(fields.get('COMMON_COLUMNS_CONTRAGENT_ACCOUNT','')):
+            return finish(request,ctx,reply('clarification','В исходном платеже некорректный IBAN получателя: нужен белорусский номер из 28 символов. Сверьте реквизиты; черновик не создан.',steps=steps))
         repeat_amt = named
         if not repeat_amt:
             amt_m = re.search(r"(?:сумма|на)\s+(\d+(?:[.,]\d{1,2})?)\b", lower)
@@ -1257,8 +1343,10 @@ async def handle_message(request,ident,body,ctx,turns,invoice):
 
 
 @app.post("/v1/sessions/{ident}/drafts/{draft_id}/sms", response_model=SmsChallenge)
-def issue_sms(request: Request, ident: str, draft_id: str):
+def issue_sms(request: Request, ident: str, draft_id: str, body: SmsRequest):
     session(request,ident)
+    if not body.reviewed_recipient:
+        raise HTTPException(409,'Сначала проверьте реквизиты и подтвердите их в карточке черновика')
     now = int(time.time())
     with db(request) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1358,6 +1446,7 @@ class DirectPaymentIn(BaseModel):
     recipient_account: str = ""
     recipient_unp: str = ""
     amount: float = Field(gt=0)
+    currency: Literal['BYN','USD','RUB','EUR'] = 'BYN'
     purpose: str = "Оплата по договору"
     mode: Literal["execute", "sign_later", "draft"] = "execute"
 
@@ -1391,7 +1480,7 @@ def get_dashboard(request: Request, client_id: Optional[int] = None):
         valid_ids = {int(c["id"]) for c in companies}
         target_client = client_id if (client_id and client_id in valid_ids) else (int(companies[0]["id"]) if companies else 0)
         acc_rows = conn.execute(
-            "SELECT number, balance FROM accounts WHERE client=? ORDER BY number",
+            "SELECT number, balance FROM accounts WHERE client=? ORDER BY (COALESCE((SELECT currency FROM account_currencies ac WHERE ac.client=accounts.client AND ac.number=accounts.number),'BYN') != 'BYN'), number",
             (target_client,),
         ).fetchall()
         accounts = [
@@ -1402,7 +1491,7 @@ def get_dashboard(request: Request, client_id: Optional[int] = None):
                 "description": f"Счёт •• {number[-4:]}",
                 "number": number,
                 "balance": float(money(bal)),
-                "currency": "BYN",
+                "currency": __import__('demo_restore').currency_for(conn,target_client,number),
             }
             for number, bal in acc_rows
         ]
@@ -1424,7 +1513,7 @@ def get_dashboard(request: Request, client_id: Optional[int] = None):
                 "date": v["date"] or FIXTURE_DAY,
                 "status": status_name,
                 "amount": amt,
-                "currency": "BYN",
+                "currency": v['currency'],
                 "docType": "Платёжное поручение",
                 "customerName": v["recipient"] or v["recipient_account"] or "Контрагент",
                 "isFavorite": bool(d.get("isFavorite", False)),
@@ -1440,7 +1529,7 @@ def get_dashboard(request: Request, client_id: Optional[int] = None):
                     "date": v["date"] or FIXTURE_DAY,
                     "direction": "in" if d.get("direction") == "in" else "out",
                     "amount": amt,
-                    "currency": "BYN",
+                    "currency": v['currency'],
                     "counterparty": v["recipient"] or "Контрагент",
                     "purpose": v["purpose"] or "Оплата",
                 })
@@ -1555,6 +1644,11 @@ def create_direct_payment(request: Request, body: DirectPaymentIn):
     status_id, status_name = status_map[body.mode]
     with db(request) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        from demo_restore import currency_for
+        if not conn.execute('SELECT 1 FROM accounts WHERE client=? AND number=?',(body.client_id,body.from_account)).fetchone():
+            raise HTTPException(422,'Счёт не принадлежит выбранному клиенту')
+        if currency_for(conn,body.client_id,body.from_account) != body.currency:
+            raise HTTPException(422,'Валюта платежа должна совпадать с валютой счёта. Конвертация не выполняется.')
         if body.mode == "execute":
             changed = conn.execute(
                 "UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",
@@ -1565,6 +1659,7 @@ def create_direct_payment(request: Request, body: DirectPaymentIn):
         ident = (conn.execute("SELECT max(id)+1 FROM documents").fetchone()[0]) or 1
         doc = {
             "id": ident,
+            "currency": body.currency,
             "docType": "PAYDOCBY",
             "status": {"id": status_id, "name": status_name},
             "attributes": [

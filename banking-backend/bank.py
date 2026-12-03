@@ -97,7 +97,9 @@ def balance(request: Request, number: str):
         row = conn.execute("SELECT balance FROM accounts WHERE client=? AND number=?", (client,number)).fetchone()
         if row is None:
             raise HTTPException(404, "Счёт не найден")
-        return {"clientId":client,"accountNumber":number,"currency":{"code":"933","alphaCode":"BYN"},"balance":money(row[0])}
+        from demo_restore import currency_for
+        currency=currency_for(conn,client,number)
+        return {"clientId":client,"accountNumber":number,"currency":{"code":{'BYN':'933','USD':'840','RUB':'643'}.get(currency,''),"alphaCode":currency},"balance":money(row[0])}
 
 
 @bank.get("/clients/{client}/documents")
@@ -145,6 +147,10 @@ def credit_internal_recipient(conn, sender_client: int, fields: dict) -> None:
     if not recipient_rows:
         return
     recipient_client = recipient_rows[0][0]
+    from demo_restore import currency_for
+    payment_currency=currency_for(conn,sender_client,from_account)
+    if currency_for(conn,recipient_client,target_account) != payment_currency:
+        raise HTTPException(422,'Валюты счетов различаются. Автоматическая конвертация не выполняется.')
     if len(recipient_rows) > 1:
         target_name = (fields.get(RECIPIENT) or "").casefold().strip()
         target_tokens = {t for t in re.findall(r"[а-яa-z0-9]+", target_name) if len(t) >= 3 and t not in {"ооо", "оао", "зао", "руп", "чуп", "одо"}}
@@ -167,6 +173,7 @@ def credit_internal_recipient(conn, sender_client: int, fields: dict) -> None:
     next_id = (conn.execute("SELECT max(id)+1 FROM documents").fetchone()[0]) or 1
     in_doc = {
         "id": next_id,
+        "currency": payment_currency,
         "docType": "PAYDOCBY",
         "direction": "in",
         "status": {"id": STATUS["Исполнен"], "name": "Исполнен"},
@@ -244,6 +251,9 @@ def sign(request: Request, client: int, ident: int):
         if not fields.get(PURPOSE) or not fields.get("COMMON_COLUMNS_CONTRAGENT_ACCOUNT"):
             raise HTTPException(409,"Черновик сохранён. Для проведения нужны проверенные реквизиты и назначение платежа.")
         details = json.loads(fields.get("PHOTO_DETAILS") or "{}")
+        from risk_engine import validate_iban
+        if details.get('route') not in ('RU','IBAN') and not validate_iban(fields.get('COMMON_COLUMNS_CONTRAGENT_ACCOUNT','')):
+            raise HTTPException(409,'Некорректный IBAN получателя: требуется 28 символов. Сверьте реквизиты.')
         if details.get("route")=="RU" and not all(details.get(k) for k in ("account","inn","bic","correspondent")):
             raise HTTPException(409,"Неполные российские реквизиты: нужны счёт, ИНН, БИК и корреспондентский счёт.")
         changed = conn.execute("UPDATE accounts SET balance=balance-? WHERE client=? AND number=? AND balance>=?",

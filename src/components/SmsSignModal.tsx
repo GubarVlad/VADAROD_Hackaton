@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { MessageSquareCode, ShieldCheck, X } from 'lucide-react';
 
 interface SmsSignModalProps {
@@ -31,6 +32,20 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
   const [showVirtualSms, setShowVirtualSms] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const [viewport, setViewport] = useState<React.CSSProperties>();
+
+  useEffect(() => {
+    if (!open) return;
+    const vv = window.visualViewport;
+    const sync = () => setViewport(vv ? { top: vv.offsetTop, height: vv.height } : undefined);
+    sync();
+    vv?.addEventListener('resize', sync);
+    vv?.addEventListener('scroll', sync);
+    return () => {
+      vv?.removeEventListener('resize', sync);
+      vv?.removeEventListener('scroll', sync);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -90,10 +105,6 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
       inputRefs.current[idx + 1]?.focus();
     }
 
-    const joined = next.join('');
-    if (joined.length === 4) {
-      submitCode(joined);
-    }
   };
 
   const handleKeyDown = (idx: number, e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -106,7 +117,6 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
     const arr = expectedCode.split('');
     setDigits(arr);
     setError(null);
-    submitCode(expectedCode);
   };
 
   const handleResend = async () => {
@@ -120,8 +130,16 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
     inputRefs.current[0]?.focus();
   };
 
-  return (
-    <div className="fixed inset-0 z-[70] flex items-end justify-center">
+  const compact = typeof viewport?.height === 'number' && viewport.height < 520;
+
+  return createPortal(
+    <div
+      className="fixed inset-x-0 z-[140] flex flex-col items-center gap-3 pt-[max(6px,env(safe-area-inset-top))]"
+      style={viewport || { top: 0, bottom: 0 }}
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
       <div
         className="absolute inset-0 bg-black/55 backdrop-blur-[2px]"
         onClick={onClose}
@@ -129,9 +147,9 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
 
       {/* Virtual Incoming SMS Push Banner */}
       {showVirtualSms && (
-        <div className="fixed top-[max(6px,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-[80] w-[calc(100%-24px)] max-w-[396px] bg-[#1f272a]/95 backdrop-blur-md text-white rounded-[18px] p-3.5 shadow-2xl border border-white/15 animate-fade-in">
+        <div className="relative z-[80] shrink-0 w-[calc(100%-24px)] max-w-[396px] bg-[#1f272a]/95 backdrop-blur-md text-white rounded-[18px] p-3.5 shadow-2xl border border-white/15 animate-fade-in">
           <div className="flex items-start justify-between gap-2.5">
-            <div className="flex items-start gap-2.5">
+            <div className="flex min-w-0 items-start gap-2.5">
               <div className="w-9 h-9 rounded-[10px] bg-[#087481] flex items-center justify-center shrink-0 mt-0.5">
                 <MessageSquareCode className="w-5 h-5 text-white" />
               </div>
@@ -156,7 +174,8 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
             <button
               type="button"
               onClick={() => setShowVirtualSms(false)}
-              className="text-white/50 hover:text-white p-0.5 cursor-pointer"
+              aria-label="Скрыть уведомление СМС"
+              className="shrink-0 text-white/50 hover:text-white p-0.5 cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -174,10 +193,10 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
       )}
 
       {/* SMS Bottom Sheet */}
-      <div className="relative w-full max-w-[420px] bg-white rounded-t-[24px] shadow-2xl p-5 pb-[max(24px,env(safe-area-inset-bottom))] animate-sheet-up">
+      <div className="relative mt-auto min-h-0 max-h-full w-full max-w-[420px] overflow-y-auto overscroll-contain bg-white rounded-t-[24px] shadow-2xl p-5 pb-[max(24px,env(safe-area-inset-bottom))] animate-sheet-up">
         <div className="flex items-start justify-between mb-4">
-          <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-full bg-[#e6f4f6] text-[#087481] flex items-center justify-center">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="w-10 h-10 shrink-0 rounded-full bg-[#e6f4f6] text-[#087481] flex items-center justify-center">
               <ShieldCheck className="w-5 h-5" />
             </div>
             <div>
@@ -193,13 +212,13 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Закрыть"
-            className="w-8 h-8 rounded-full bg-[#eef4f6] flex items-center justify-center text-[#546269] cursor-pointer"
+            className="w-8 h-8 shrink-0 rounded-full bg-[#eef4f6] flex items-center justify-center text-[#546269] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="bg-[#f2f7f8] rounded-[14px] p-3 mb-5 text-[13px] text-[#324046]">
+        <div className={`${compact ? 'hidden' : ''} bg-[#f2f7f8] rounded-[14px] p-3 mb-5 text-[13px] text-[#324046]`}>
           {description}
         </div>
 
@@ -213,6 +232,7 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
               }}
               type="text"
               inputMode="numeric"
+              aria-label={`Цифра кода ${idx + 1}`}
               maxLength={1}
               value={d}
               onChange={(e) => handleDigitChange(idx, e.target.value)}
@@ -257,6 +277,7 @@ export const SmsSignModal: React.FC<SmsSignModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

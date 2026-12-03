@@ -100,7 +100,7 @@ def match_counterparties(
 def validate_iban(iban: str) -> bool:
     if not iban:
         return False
-    return bool(re.fullmatch(r"BY\d{2}[A-Z0-9]{10,28}", iban.upper()))
+    return bool(re.fullmatch(r"BY\d{2}[A-Z0-9]{24}", iban.upper()))
 
 
 def validate_unp(unp: str) -> bool:

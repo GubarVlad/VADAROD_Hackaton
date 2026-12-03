@@ -249,9 +249,7 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
     }
     const demoSlot = Number(new URLSearchParams(location.search).get('demo'));
     const demoClientId = demoSlot >= 1 && demoSlot <= 4 ? 9000 + demoSlot : undefined;
-    if (session && (demoClientId
-      ? session.client_id === demoClientId
-      : (!activeClientId || session.client_id === activeClientId) &&
+    if (session && ((!activeClientId || session.client_id === activeClientId) &&
         (!activeAccountNumber || session.account_number === activeAccountNumber))) {
       return;
     }
@@ -263,8 +261,8 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
         if (!active) return;
         const available = list.filter((item) => item.accounts.length);
         const firstClient =
-          available.find((item) => item.client_id === demoClientId) ||
           (activeClientId ? available.find((item) => item.client_id === activeClientId) : undefined) ||
+          available.find((item) => item.client_id === demoClientId) ||
           available[0];
         if (!firstClient) {
           setError('В тестовом банке нет доступных счетов.');
@@ -310,7 +308,7 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
     return () => {
       active = false;
     };
-  }, [open, session, activeClientId, activeAccountNumber]);
+  }, [open, activeClientId, activeAccountNumber]);
 
   useEffect(() => {
     if (open) bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -370,6 +368,12 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
       setPhotoOffer(false);
       setRecognitionHint('');
       if (reply.draft) onDataChanged?.();
+      if (reply.draft) {
+        const updated = reply.draft;
+        setMessages(list => list.map(item => item.reply?.draft?.draft_id === updated.draft_id && item.reply
+          ? { ...item, reply: { ...item.reply, draft: updated } } : item));
+        setSms(undefined);
+      }
       append('assistant', reply.message, reply);
     });
   }
@@ -383,6 +387,7 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
     if (!session) return;
     void run(async () => {
       if (action === 'confirm' && !code) {
+        if (!reviewed) throw new Error('Сначала проверьте данные и отметьте «Я сверил реквизиты».');
         const challenge = await banking.sms(session.session_id, draftId);
         setSms({ draftId, reviewed, code: challenge.demo_code });
         return;
@@ -1507,18 +1512,14 @@ export function AiChatModal({ open, onClose, onDataChanged, activeClientId, acti
           setSms(undefined);
           setError('');
         }}
-        onConfirm={async (_enteredCode) => {
+        onConfirm={async (enteredCode) => {
           if (!session || !sms) return;
-          // Получаем актуальный challenge перед подписью. Это устраняет
-          // рассинхронизацию кода при повторном открытии карточки или
-          // когда старый SMS успел истечь во время проверки реквизитов.
-          const challenge = await banking.sms(session.session_id, sms.draftId);
           const reply = await banking.decide(
             session.session_id,
             sms.draftId,
             'confirm',
             sms.reviewed,
-            challenge.demo_code
+            enteredCode
           );
           setSms(undefined);
           append('assistant', reply.message, reply);
